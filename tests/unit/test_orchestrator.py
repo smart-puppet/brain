@@ -1277,3 +1277,13 @@ def test_speak_ready_prompt_falls_back_when_field_missing() -> None:
   orch._speak_ready_prompt()
   assert spy.submitted == ["Hello! I'm Kace, and I'm ready to listen!"]
 
+
+def test_looking_bridge_blocks_hallucinated_objects_without_fresh_scene() -> None:
+  cfg = _base_cfg()
+  orch = Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=PassthroughVad())
+  orch._block_vision_tts = False
+  orch._bridge_phrase_spoken = False
+  orch._vision_fresh_this_turn = False
+  assert orch._allow_tts_phrase("Je regarde tout autour de moi.") is True
+  assert orch._allow_tts_phrase("Il y a une jolie plante et une chaise.") is False
+

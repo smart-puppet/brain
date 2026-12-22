@@ -338,6 +338,10 @@ def apply_language_profile(config: dict[str, Any]) -> dict[str, Any]:
     config["tts"]["config_path"] = profile["tts_config_path"]
   if "system_prompt" in profile:
     config["llm"]["system_prompt"] = profile["system_prompt"].strip()
+  if "memory_enabled" in profile:
+    config["llm"]["memory_enabled"] = bool(profile["memory_enabled"])
+  if "memory_namespace" in profile:
+    config["llm"]["memory_namespace"] = str(profile["memory_namespace"])
 
   config["language"]["active"] = active
   return config

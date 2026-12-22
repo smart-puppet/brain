@@ -35,7 +35,7 @@ vad:
 puppet:
   barge_in_enabled: false        # RMS barge-in is for regular-mic only
   # Short post-reply cooldown absorbs room reverb / ALSA tail / servo click.
-  post_reply_cooldown_ms: 250
+  post_reply_cooldown_ms: 180
   echo_quiet_ms: 0
   post_reply_echo_ms: 0
   fresh_speech_timeout_ms: 0

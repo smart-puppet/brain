@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -22,34 +23,19 @@ logger = logging.getLogger(__name__)
 # One locale only: mixing EN/FR/DE in this block pulls Gemma into the wrong language.
 _VISION_BY_LANG: dict[str, str] = {
   "en": """\
-Private robot state may appear at the end of the last user message \
-(BodyStatus / CameraJSON). Never copy or read it aloud. \
-Never output BodyStatus, Motion=, CameraJSON, SEEING, PATH, RANGES, Vision, or meter readings. \
-Object names in CameraJSON are always English YOLO labels. \
-When you speak, use ordinary English (potted plant → plant). \
-Always speak at least one short sentence. Never reply with only a tag. \
-If they asked what you see (including now / again / and there), answer from CameraJSON \
-objects in your own words — never copy JSON aloud. \
-If they asked what you see and there is no CameraJSON, say you are looking \
-and add <<look>> as a hidden last line. Do not invent or repeat old objects. \
-Do not add <<look>> for greetings, thanks, or small talk. \
-Do not add <<follow>> unless they asked you to follow or come with them. \
-<<seek>> means you look for them; you cannot hide. \
-Do not count to ten yourself; a separate voice does that, then you search the room. \
-If BodyStatus already says following or searching, do not add <<follow>> or <<seek>> again. \
-Never say you are standing still. That is private. \
-No tag for stories, greetings, or normal chat. Never say the tags out loud. \
-A motion reply is one spoken sentence and its tag. Write the tag BEFORE the period.
-
-Copy this pattern. Chat has no tag. Motion has the tag before the period:
+Private robot state (BodyStatus / CameraJSON) may appear at the end of the last user message. \
+Never read, copy, or output BodyStatus, Motion=, CameraJSON, SEEING, PATH, RANGES, Vision, or meters. \
+CameraJSON names are English YOLO labels; speak ordinary English (potted plant → plant). \
+Always speak at least one short sentence; never reply with only a tag, and never say tags aloud. \
+If asked what you see, answer from CameraJSON in your own words; if CameraJSON is missing, say ONLY that you are looking and add <<look>> (never guess or invent objects). \
+No <<look>> for chat/greetings. No <<follow>> unless asked to follow/come. \
+<<seek>> means you search (never hide; never count to ten yourself). \
+If BodyStatus already says following/searching, do not repeat <<follow>> or <<seek>>. Never say you are standing still. \
+No tag for normal chat or stories. For motion, write the tag BEFORE the period:
 Child: Hello, how are you?
 You: Hi! What do you want to play or talk about?
-Child: What are you doing? Why are you moving?
-You: I am just talking with you.
 Child: Can you follow me?
 You: Okay! I will follow you. <<follow>>
-Child: Come here.
-You: Okay! I am coming with you. <<follow>>
 Child: Let's play hide-and-seek.
 You: Okay! I will look for you. <<seek>>
 Child: Stop.
@@ -59,38 +45,21 @@ You: I am looking! <<look>>
 Child: Can you move forward?
 You: Okay, I will roll forward a little <<forward>>
 Child: Can you go a little bit backward?
-You: Okay, I will roll backward a little <<backward>>
-If they asked you to roll, write <<forward>> or <<backward>> before any period.""",
+You: Okay, I will roll backward a little <<backward>>""",
   "fr": """\
-L'état privé du robot peut apparaître à la fin du dernier message de l'enfant \
-(BodyStatus / CameraJSON). Ne le copie jamais et ne le lis jamais à voix haute. \
-N'écris jamais BodyStatus, Motion=, CameraJSON, SEEING, PATH, RANGES, Vision, ni des mesures en mètres. \
-Les noms d'objets dans CameraJSON sont toujours en anglais (labels YOLO). \
-Quand tu parles, traduis chaque nom en français (bed→lit, chair→chaise, \
-plant→plante, person→personne). \
-Dis toujours au moins une phrase courte à l'enfant. Ne réponds jamais avec seulement une balise. \
-S'il a demandé ce que tu vois (y compris maintenant, encore, et là), réponds à partir des \
-objets CameraJSON avec tes propres mots d'enfant — ne copie jamais le JSON. \
-S'il a demandé ce que tu vois et qu'il n'y a pas de CameraJSON, dis que tu regardes \
-et ajoute <<look>> en dernière ligne cachée. N'invente pas et ne répète pas de vieux objets. \
-N'ajoute pas <<look>> pour un bonjour, un merci, ou du bavardage. \
-N'ajoute pas <<follow>> sauf s'il a demandé de le suivre ou de venir avec lui. \
-<<seek>> veut dire que TU cherches l'enfant ; tu ne peux pas te cacher. \
-Ne compte pas jusqu'à dix toi-même ; une autre voix le fait, puis tu cherches dans la pièce. \
-Si BodyStatus dit déjà que tu suis ou que tu cherches, n'ajoute pas <<follow>> ni <<seek>>. \
-Ne dis jamais que tu es immobile. C'est privé. \
-Pas de balise pour les histoires, les salutations, ou le chat normal. Ne dis jamais les balises à voix haute. \
-Une réponse mouvement est une phrase et sa balise. Écris la balise AVANT le point.
-
-Copie ce modèle. Le chat n'a pas de balise. Le mouvement a la balise avant le point :
+L'état privé du robot (BodyStatus / CameraJSON) peut apparaître à la fin du dernier message de l'enfant. \
+Ne lis, ne copie et n'écris jamais BodyStatus, Motion=, CameraJSON, SEEING, PATH, RANGES, Vision ni des mètres. \
+Traduis les labels YOLO anglais en français (bed→lit, chair→chaise, plant→plante, person→personne). \
+Dis toujours au moins une courte phrase ; jamais seulement une balise, et ne dis jamais les balises à voix haute. \
+Si on demande ce que tu vois, réponds depuis CameraJSON avec tes mots ; si CameraJSON manque, dis SEULEMENT que tu regardes et ajoute <<look>> (n'invente jamais d'objets). \
+Pas de <<look>> pour le bavardage. Pas de <<follow>> sauf demande de suivre/venir. \
+<<seek>> veut dire que TU cherches (ne te cache pas ; ne compte pas jusqu'à dix toi-même). \
+Si BodyStatus dit déjà suivre/chercher, ne répète pas <<follow>>/<<seek>>. Ne dis jamais que tu es immobile. \
+Pas de balise pour le chat normal ou les histoires. Pour rouler, écris la balise AVANT le point :
 Enfant : Bonjour, ça va ?
 Toi : Coucou ! Qu'est-ce que tu veux faire ?
-Enfant : Pourquoi tu bouges ? Tu fais quoi ?
-Toi : Je te parle, c'est tout.
 Enfant : Tu peux me suivre ?
 Toi : D'accord ! Je te suis. <<follow>>
-Enfant : Viens ici.
-Toi : D'accord ! J'arrive avec toi. <<follow>>
 Enfant : On joue à cache-cache ?
 Toi : D'accord ! Je te cherche. <<seek>>
 Enfant : Arrête.
@@ -100,37 +69,21 @@ Toi : Je regarde ! <<look>>
 Enfant : Tu peux avancer ?
 Toi : D'accord, j'avance un peu <<forward>>
 Enfant : Tu peux reculer ?
-Toi : D'accord, je recule un peu <<recule>>
-S'il a demandé de rouler, écris <<forward>> ou <<recule>> avant le point.""",
+Toi : D'accord, je recule un peu <<recule>>""",
   "de": """\
-Privater Roboterzustand kann am Ende der letzten Kind-Nachricht stehen \
-(BodyStatus / CameraJSON). Nie vorlesen, nie kopieren. \
-Nie BodyStatus, Motion=, CameraJSON, SEEING, PATH, RANGES, Vision oder Meterzahlen ausgeben. \
-Objektnamen in CameraJSON sind immer englische YOLO-Labels. \
-Beim Sprechen ins Deutsche übersetzen (bed→Bett, chair→Stuhl, plant→Pflanze, person→Person). \
-Immer mindestens einen kurzen Satz zum Kind sagen. Nie nur ein Tag antworten. \
-Wenn gefragt wird, was du siehst (auch jetzt, nochmal, und da), aus CameraJSON-Objekten \
-mit eigenen Kinderwörtern antworten — JSON nie vorlesen. \
-Wenn gefragt wird, was du siehst, und kein CameraJSON da ist, sag dass du schaust \
-und füge <<look>> als versteckte letzte Zeile hinzu. Keine alten Objekte erfinden oder wiederholen. \
-Kein <<look>> bei Hallo, Danke oder Smalltalk. \
-Kein <<follow>> außer sie bitten dich zu folgen oder mitzukommen. \
-<<seek>> heißt: DU suchst das Kind; du kannst dich nicht verstecken. \
-Nicht selbst bis zehn zählen; eine andere Stimme zählt, dann suchst du im Zimmer. \
-Wenn BodyStatus schon sagt dass du folgst oder suchst, kein <<follow>> oder <<seek>> nochmal. \
-Nie sagen dass du stillstehst. Das ist privat. \
-Kein Tag für Geschichten, Begrüßung oder normales Quatschen. Tags nie laut sagen. \
-Eine Fahr-Antwort ist ein Satz und sein Tag. Schreib das Tag VOR dem Punkt.
-
-Kopiere dieses Muster. Plaudern hat kein Tag. Fahren hat das Tag vor dem Punkt:
+Privater Roboterzustand (BodyStatus / CameraJSON) kann am Ende der letzten Kind-Nachricht stehen. \
+Nie BodyStatus, Motion=, CameraJSON, SEEING, PATH, RANGES, Vision oder Meterzahlen ausgeben oder vorlesen. \
+Übersetze englische YOLO-Labels ins Deutsche (bed→Bett, chair→Stuhl, plant→Pflanze, person→Person). \
+Immer mindestens einen kurzen Satz sagen; nie nur ein Tag antworten, Tags nie laut sagen. \
+Wenn gefragt wird was du siehst, antworte aus CameraJSON in Kinderwörtern; fehlt CameraJSON, sag NUR dass du schaust und füge <<look>> hinzu (niemals Objekte erfinden). \
+Kein <<look>> bei Smalltalk. Kein <<follow>> außer bei Bitte zu folgen/mitzukommen. \
+<<seek>> heißt DU suchst (nicht verstecken; nicht selbst bis zehn zählen). \
+Wenn BodyStatus schon folgen/suchen sagt, kein <<follow>>/<<seek>> wiederholen. Nie sagen dass du stillstehst. \
+Kein Tag bei normalem Quatschen oder Geschichten. Beim Fahren das Tag VOR den Punkt schreiben:
 Kind: Hallo, wie geht's?
 Du: Hi! Was möchtest du spielen oder reden?
-Kind: Was machst du? Warum bewegst du dich?
-Du: Ich rede nur mit dir.
 Kind: Kannst du mir folgen?
 Du: Okay! Ich folge dir. <<follow>>
-Kind: Komm her.
-Du: Okay! Ich komme mit. <<follow>>
 Kind: Lass uns Verstecken spielen.
 Du: Okay! Ich suche dich. <<seek>>
 Kind: Stopp.
@@ -140,8 +93,7 @@ Du: Ich schaue! <<look>>
 Kind: Kannst du vorwärts fahren?
 Du: Okay, ich fahre ein Stück vor <<forward>>
 Kind: Kannst du rückwärts fahren?
-Du: Okay, ich fahre ein Stück rückwärts <<backward>>
-Wenn sie dich bitten zu rollen, schreib <<forward>> oder <<backward>> vor dem Punkt.""",
+Du: Okay, ich fahre ein Stück rückwärts <<backward>>""",
 }
 
 
@@ -227,6 +179,7 @@ class LlamaLlm(LlmBackend):
     repeat_penalty: float = 1.0,
     max_tokens: int = 512,
     max_history_messages: int = 24,
+    history_trim_to: int | None = None,
     system_prompt: str = "",
     language: str = "en",
   ) -> None:
@@ -239,6 +192,9 @@ class LlamaLlm(LlmBackend):
 
     self._max_tokens = max_tokens
     self._max_history_messages = max(0, int(max_history_messages))
+    self._history_trim_to = (
+      int(history_trim_to) if history_trim_to is not None else None
+    )
     self._temperature = temperature
     self._top_p = float(top_p)
     self._top_k = int(top_k)
@@ -246,9 +202,12 @@ class LlamaLlm(LlmBackend):
     self._frequency_penalty = float(frequency_penalty)
     self._repeat_penalty = float(repeat_penalty)
     self._system_prompt = system_prompt.strip()
+    self._memory_block = ""
     self._vision_instructions = vision_instructions(language)
     self._n_ctx = n_ctx
     self._cancelled = False
+    self._llama_lock = threading.Lock()
+    self._memory_cancel = threading.Event()
     self._last_perf: LlamaPerfStats | None = None
     self._vision_hint_fn = None
     self._vision_refresh_fn = None
@@ -324,13 +283,15 @@ class LlamaLlm(LlmBackend):
     """Optional callable invoked before each reply to request a fresh eyes capture."""
     self._vision_refresh_fn = fn
 
+  def set_memory_block(self, block: str) -> None:
+    """Set frozen long-term memory bullets (updated only during idle gaps)."""
+    self._memory_block = (block or "").strip()
+
   def _frozen_system(self) -> str:
-    """Persona + static robot rules. Must not change between turns (KV prefix)."""
+    """Persona + static robot rules (+ optional memory). Frozen across active turns."""
     rules = getattr(self, "_vision_instructions", None) or vision_instructions("en")
-    base = self._system_prompt
-    if base:
-      return f"{base}\n\n{rules}"
-    return rules
+    parts = [p for p in (self._system_prompt, rules, getattr(self, "_memory_block", "")) if p]
+    return "\n\n".join(parts)
 
   def _mutable_robot_state(self) -> str:
     if not self._vision_hint_fn:
@@ -348,7 +309,9 @@ class LlamaLlm(LlmBackend):
     prompt_msgs = conversation.prompt_messages()
     limit = getattr(self, "_max_history_messages", 24)
     if limit > 0 and len(prompt_msgs) > limit:
-      prompt_msgs = prompt_msgs[-limit:]
+      target = getattr(self, "_history_trim_to", None)
+      keep = target if (target is not None and 0 < target < limit) else limit
+      prompt_msgs = prompt_msgs[-keep:]
       while prompt_msgs and prompt_msgs[0].role != "user":
         prompt_msgs = prompt_msgs[1:]
     for msg in prompt_msgs:
@@ -366,50 +329,127 @@ class LlamaLlm(LlmBackend):
         break
     return messages
 
+  def extract_memory_facts(
+    self,
+    messages: list[dict[str, str]],
+    *,
+    max_tokens: int = 160,
+  ) -> str | None:
+    """Idle-only background completion for memory extraction; yields immediately on live turn."""
+    lock = getattr(self, "_llama_lock", None)
+    cancel_ev = getattr(self, "_memory_cancel", None)
+    if lock is not None and not lock.acquire(blocking=False):
+      return None
+    try:
+      if cancel_ev is not None:
+        cancel_ev.clear()
+      chunks: list[str] = []
+      stream = self._llm.create_chat_completion(
+        messages=messages,
+        stream=True,
+        temperature=0.2,
+        top_p=0.9,
+        max_tokens=max(16, int(max_tokens)),
+      )
+      for chunk in stream:
+        if cancel_ev is not None and cancel_ev.is_set():
+          return None
+        delta = chunk["choices"][0]["delta"]
+        token = delta.get("content") or ""
+        if token:
+          chunks.append(token)
+      return "".join(chunks).strip()
+    except Exception as exc:  # noqa: BLE001
+      logger.warning("Idle memory extraction skipped: %s", exc)
+      return None
+    finally:
+      if lock is not None:
+        lock.release()
+
+  def rewarm_prefix(self) -> None:
+    """Silently re-cache the frozen system prefix while idle after memory extraction."""
+    lock = getattr(self, "_llama_lock", None)
+    cancel_ev = getattr(self, "_memory_cancel", None)
+    if lock is not None and not lock.acquire(blocking=False):
+      return
+    try:
+      if cancel_ev is not None and cancel_ev.is_set():
+        return
+      system = self._frozen_system()
+      if not system:
+        return
+      stream = self._llm.create_chat_completion(
+        messages=[
+          {"role": "system", "content": system},
+          {"role": "user", "content": "Hi"},
+        ],
+        stream=True,
+        temperature=0.0,
+        max_tokens=1,
+      )
+      for _ in stream:
+        if cancel_ev is not None and cancel_ev.is_set():
+          break
+    except Exception:  # noqa: BLE001
+      pass
+    finally:
+      if lock is not None:
+        lock.release()
+
   def stream_reply(self, conversation: Conversation) -> Iterator[str]:
     self._cancelled = False
     self._last_perf = None
+    cancel_ev = getattr(self, "_memory_cancel", None)
+    if cancel_ev is not None:
+      cancel_ev.set()
     if self._vision_refresh_fn is not None:
       try:
         self._vision_refresh_fn()
       except Exception as exc:  # noqa: BLE001
         logger.warning("Vision refresh before reply failed: %s", exc)
     messages = self._build_messages(conversation)
-    reset_llama_perf(self._llm)
-    trace_logger = logging.getLogger("puppet.trace")
+    lock = getattr(self, "_llama_lock", None)
+    if lock is not None:
+      lock.acquire()
     try:
-      stream = self._llm.create_chat_completion(
-        messages=messages,
-        stream=True,
-        temperature=self._temperature,
-        top_p=self._top_p,
-        top_k=self._top_k,
-        presence_penalty=self._presence_penalty,
-        frequency_penalty=self._frequency_penalty,
-        repeat_penalty=self._repeat_penalty,
-        max_tokens=self._max_tokens,
-      )
-      for chunk in stream:
-        if self._cancelled:
-          break
-        delta = chunk["choices"][0]["delta"]
-        token = delta.get("content") or ""
-        if token:
-          yield token
-    except RuntimeError as exc:
-      if "llama_decode" in str(exc):
-        logger.error(
-          "LLM decode failed (often GPU OOM on Jetson with concurrent STT). "
-          "Try lowering llm.n_ctx or n_batch."
-        )
-      raise
-    finally:
+      reset_llama_perf(self._llm)
+      trace_logger = logging.getLogger("puppet.trace")
       try:
-        self._last_perf = read_llama_perf(self._llm, n_ctx=self._n_ctx)
-      except RuntimeError:
-        self._last_perf = None
-      if self._last_perf is not None and trace_logger.isEnabledFor(logging.DEBUG):
-        trace_logger.debug("llm  perf %s", format_llama_perf(self._last_perf))
+        stream = self._llm.create_chat_completion(
+          messages=messages,
+          stream=True,
+          temperature=self._temperature,
+          top_p=self._top_p,
+          top_k=self._top_k,
+          presence_penalty=self._presence_penalty,
+          frequency_penalty=self._frequency_penalty,
+          repeat_penalty=self._repeat_penalty,
+          max_tokens=self._max_tokens,
+        )
+        for chunk in stream:
+          if self._cancelled:
+            break
+          delta = chunk["choices"][0]["delta"]
+          token = delta.get("content") or ""
+          if token:
+            yield token
+      except RuntimeError as exc:
+        if "llama_decode" in str(exc):
+          logger.error(
+            "LLM decode failed (often GPU OOM on Jetson with concurrent STT). "
+            "Try lowering llm.n_ctx or n_batch."
+          )
+        raise
+      finally:
+        try:
+          self._last_perf = read_llama_perf(self._llm, n_ctx=self._n_ctx)
+        except RuntimeError:
+          self._last_perf = None
+        if self._last_perf is not None and trace_logger.isEnabledFor(logging.DEBUG):
+          trace_logger.debug("llm  perf %s", format_llama_perf(self._last_perf))
+    finally:
+      if lock is not None:
+        lock.release()
 
   def cancel(self) -> None:
     self._cancelled = True
@@ -439,9 +479,27 @@ def create_llm(config: dict[str, Any]) -> LlmBackend:
     repeat_penalty=float(llm_cfg.get("repeat_penalty", 1.0)),
     max_tokens=llm_cfg.get("max_tokens", 512),
     max_history_messages=int(llm_cfg.get("max_history_messages", 24)),
+    history_trim_to=(
+      int(llm_cfg["history_trim_to"])
+      if llm_cfg.get("history_trim_to") is not None
+      else None
+    ),
     system_prompt=llm_cfg.get("system_prompt", ""),
     language=lang,
   )
+  if bool(llm_cfg.get("memory_enabled", False)):
+    from puppet.llm.memory import MemoryStore
+
+    mem_path = llm_cfg.get("memory_path") or "brain/memory.json"
+    store = MemoryStore(
+      mem_path,
+      max_facts=int(llm_cfg.get("memory_max_facts", 12)),
+      namespace=str(llm_cfg.get("memory_namespace") or "default"),
+    )
+    block = store.format_block(lang)
+    if block:
+      llm.set_memory_block(block)
+      logger.info("Loaded %d persistent memories from %s", len(store.facts()), store.path)
   if llm_cfg.get("warmup", True):
     llm.warmup(
       max_tokens=int(llm_cfg.get("warmup_max_tokens", 8)),

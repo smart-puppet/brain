@@ -3,9 +3,9 @@
 puppet:
   # --- Turn timing ---
   min_user_chars: 3
-  stt_gap_ms: 150        # fallback quiet STT wait when VAD end did not finalize
+  stt_gap_ms: 140        # fallback quiet STT wait when VAD end did not finalize
   stt_tail_ms: 160       # short trailing feed after VAD end before prompt stt.finalize()
-  post_reply_cooldown_ms: 250  # short acoustic tail after Piper finishes
+  post_reply_cooldown_ms: 180  # short acoustic tail after Piper finishes
   restart_on_partial: true
 
   # --- LLM → TTS phrasing ---

@@ -63,7 +63,15 @@ class Orchestrator:
     self._state_lock = threading.RLock()
     self._stt_lock = threading.RLock()
     self.state = PipelineState.IDLE
-    self.conversation = Conversation()
+    llm_cfg = config.get("llm", {}) or {}
+    self.conversation = Conversation(
+      max_history_messages=int(llm_cfg.get("max_history_messages", 24)),
+      history_trim_to=(
+        int(llm_cfg["history_trim_to"])
+        if llm_cfg.get("history_trim_to") is not None
+        else None
+      ),
+    )
 
     audio_cfg = config.get("audio", {})
     puppet_cfg = config.get("puppet", {})
@@ -74,6 +82,26 @@ class Orchestrator:
     self.llm = llm or create_llm(config)
     self.stt = stt or create_stt(config)
     self._vad = vad or create_vad(config)
+
+    self._memory_store = None
+    self._memory_idle_s = float(llm_cfg.get("memory_idle_s", 30.0))
+    self._memory_min_turns = max(1, int(llm_cfg.get("memory_min_turns", 2)))
+    self._memory_unsaved_turns = 0
+    self._last_turn_finished_at = 0.0
+    self._memory_thread: threading.Thread | None = None
+    self._memory_lock = threading.Lock()
+    if bool(llm_cfg.get("memory_enabled", False)):
+      from puppet.llm.memory import MemoryStore
+
+      lang_active = str((config.get("language") or {}).get("active") or "en")
+      self._memory_store = MemoryStore(
+        llm_cfg.get("memory_path") or "brain/memory.json",
+        max_facts=int(llm_cfg.get("memory_max_facts", 12)),
+        namespace=str(llm_cfg.get("memory_namespace") or "default"),
+      )
+      set_mem = getattr(self.llm, "set_memory_block", None)
+      if callable(set_mem):
+        set_mem(self._memory_store.format_block(lang_active))
 
     self._scene_ingest = None
     self._log_pub = None
@@ -1252,6 +1280,7 @@ class Orchestrator:
     self._current_reply_text = ""
     self._block_vision_tts = False
     self._block_private_tts = False
+    self._bridge_phrase_spoken = False
     prompt = self.conversation.draft_user.strip()
     # See-questions capture before reply when CameraJSON is missing; otherwise
     # Gemma <<look>> / "I am looking" still drives a fresh look after the reply.
@@ -1622,6 +1651,9 @@ class Orchestrator:
       logger.info("User: %s", user_text)
     if spoken:
       logger.info("Assistant%s: %s", tag, spoken)
+    if user_text and spoken:
+      self._memory_unsaved_turns += 1
+      self._last_turn_finished_at = time.monotonic()
     self._set_state(PipelineState.LISTENING)
     self._reply_in_progress = False
     self._current_reply_text = ""
@@ -1686,6 +1718,19 @@ class Orchestrator:
     if any(tok in lowered for tok in ("| path", "| ranges", "camerajson", "~1.", "~2.")):
       self._block_vision_tts = True
       return False
+    # If the model says "I am looking" without a fresh scene yet, allow only that
+    # short bridge phrase and block any following phrases so it cannot hallucinate
+    # fake objects before the real capture + describe pass speaks.
+    if (
+      not getattr(self, "_vision_fresh_this_turn", False)
+      and not self._have_fresh_look_scene()
+      and self._looks_like_looking_bridge(text)
+    ):
+      if getattr(self, "_bridge_phrase_spoken", False):
+        return False
+      self._bridge_phrase_spoken = True
+      self._block_vision_tts = True
+      return True
     return True
 
   def _on_generation_done(self, reply: str, epoch: int) -> None:
@@ -1699,6 +1744,8 @@ class Orchestrator:
     from puppet.play.actions import parse_robot_actions
 
     spoken, actions = parse_robot_actions(reply or "")
+    if getattr(self, "_bridge_phrase_spoken", False) and not self._vision_fresh_this_turn:
+      spoken = " ".join(self._recent_tts_phrases).strip() or spoken
     if actions:
       if any(a in ("forward", "back", "idle", "seek") for a in actions) and not re.search(
         r"<<\s*(forward|back|backward|recule|avance|vorwaerts|stop|idle|seek)\s*>>",
@@ -2031,6 +2078,69 @@ class Orchestrator:
 
     self._tick_gap()
     self._tick_stt_tail()
+    self._tick_idle_memory()
+
+  def _tick_idle_memory(self) -> None:
+    """Summarize recent chat into persistent memory only after sustained quiet."""
+    if self._memory_store is None or self._memory_unsaved_turns < self._memory_min_turns:
+      return
+    if self._last_turn_finished_at <= 0:
+      return
+    if time.monotonic() - self._last_turn_finished_at < self._memory_idle_s:
+      return
+    if (
+      self.state != PipelineState.LISTENING
+      or self._reply_still_active()
+      or self._user_speaking_now()
+      or bool(self.conversation.draft_user.strip())
+    ):
+      return
+    if self._play is not None and self._play.mode != "idle":
+      return
+    extract_fn = getattr(self.llm, "extract_memory_facts", None)
+    if not callable(extract_fn):
+      return
+    with self._memory_lock:
+      if self._memory_thread is not None and self._memory_thread.is_alive():
+        return
+      recent = list(self.conversation.messages[-12:])
+      if len(recent) < 2:
+        self._memory_unsaved_turns = 0
+        return
+      # Avoid retrying every 20 ms tick if extraction yields no changes or is aborted.
+      self._last_turn_finished_at = time.monotonic()
+      self._memory_thread = threading.Thread(
+        target=self._run_idle_memory_update,
+        args=(recent,),
+        daemon=True,
+        name="puppet-memory",
+      )
+      self._memory_thread.start()
+
+  def _run_idle_memory_update(self, recent: list) -> None:
+    from puppet.llm.memory import parse_memory_facts
+
+    store = self._memory_store
+    if store is None:
+      return
+    lang = str((self.config.get("language") or {}).get("active") or "en")
+    messages = store.build_extraction_messages(lang, recent)
+    raw = self.llm.extract_memory_facts(messages, max_tokens=160)
+    if raw is None:
+      return
+    facts = parse_memory_facts(raw, max_facts=int((self.config.get("llm") or {}).get("memory_max_facts", 12)))
+    if facts:
+      changed = store.set_facts(facts)
+      if changed:
+        set_mem = getattr(self.llm, "set_memory_block", None)
+        if callable(set_mem):
+          set_mem(store.format_block(lang))
+        logger.info("Updated persistent memory (%d facts)", len(store.facts()))
+    # Re-warm system KV prefix after idle extraction so the next turn stays fast.
+    rewarm = getattr(self.llm, "rewarm_prefix", None)
+    if callable(rewarm):
+      rewarm()
+    self._memory_unsaved_turns = 0
 
   def listen_once(self, duration_s: float = 5.0) -> None:
     self._open_capture()

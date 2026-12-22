@@ -148,3 +148,88 @@ def test_build_messages_caps_history_window() -> None:
   assert messages[1]["role"] == "user"
   assert messages[-1] == {"role": "user", "content": "latest"}
   assert len(messages) <= 5
+
+
+def test_conversation_block_trimming_preserves_kv_prefix_between_trims() -> None:
+  from puppet.core.types import Conversation
+
+  conv = Conversation(max_history_messages=6, history_trim_to=4)
+  for i in range(3):
+    conv.add_user(f"u{i}")
+    conv.add_assistant(f"a{i}")
+  assert len(conv.messages) == 6
+  assert [m.content for m in conv.messages] == ["u0", "a0", "u1", "a1", "u2", "a2"]
+  # Exceeding 6 jumps down to 4 (keeping valid user-first alternation).
+  conv.add_user("u3")
+  assert len(conv.messages) == 3 or len(conv.messages) == 4
+  assert conv.messages[0].role == "user"
+  assert conv.messages[-1].content == "u3"
+  prefix_after_trim = [m.content for m in conv.messages]
+  conv.add_assistant("a3")
+  assert [m.content for m in conv.messages[: len(prefix_after_trim)]] == prefix_after_trim
+
+
+def test_memory_store_roundtrip_and_parse_facts(tmp_path) -> None:
+  from puppet.core.types import LlmMessage
+  from puppet.llm.memory import MemoryStore, parse_memory_facts
+
+  raw = """
+  - Likes drawing dragons <<follow>>
+  - Favorite story was about a puppy
+  - likes drawing dragons
+  - NONE
+  Not a bullet line
+  """
+  facts = parse_memory_facts(raw, max_facts=5)
+  assert facts == ["Likes drawing dragons", "Favorite story was about a puppy"]
+  assert parse_memory_facts("- KEINE\n- AUCUN") == []
+
+  store = MemoryStore(tmp_path / "memory.json", max_facts=5)
+  assert store.facts() == []
+  assert store.format_block("de") == ""
+  assert store.set_facts(facts) is True
+  assert store.set_facts(facts) is False
+
+  reloaded = MemoryStore(tmp_path / "memory.json", max_facts=5)
+  assert reloaded.facts() == facts
+  assert reloaded.format_block("de").startswith("Erinnerungen")
+  assert reloaded.format_block("fr").startswith("Souvenirs")
+  assert reloaded.format_block("en").startswith("Memories")
+
+  msgs = reloaded.build_extraction_messages(
+    "en",
+    [LlmMessage("user", "I love painting"), LlmMessage("assistant", "Yay! <<follow>>")],
+  )
+  assert msgs[0]["role"] == "system"
+  assert "I love painting" in msgs[1]["content"]
+  assert "<<follow>>" not in msgs[1]["content"]
+
+
+def test_extract_memory_facts_yields_on_cancel_and_injects_into_frozen_system() -> None:
+  import threading
+
+  llm = LlamaLlm.__new__(LlamaLlm)
+  llm._system_prompt = "You are Elmo."
+  llm._vision_instructions = "Rules."
+  llm._memory_block = ""
+  llm._llama_lock = threading.Lock()
+  llm._memory_cancel = threading.Event()
+  llm._llm = MagicMock()
+  llm._llm.create_chat_completion.return_value = iter(
+    [
+      {"choices": [{"delta": {"content": "- Loves puzzles\n"}}]},
+      {"choices": [{"delta": {"content": "- Has a red bike"}}]},
+    ]
+  )
+  out = llm.extract_memory_facts([{"role": "user", "content": "hi"}])
+  assert out == "- Loves puzzles\n- Has a red bike"
+
+  llm.set_memory_block("Memories:\n- Loves puzzles")
+  assert "Loves puzzles" in llm._frozen_system()
+
+  # Busy lock → immediate None without blocking live turn.
+  llm._llama_lock.acquire()
+  try:
+    assert llm.extract_memory_facts([{"role": "user", "content": "hi"}]) is None
+  finally:
+    llm._llama_lock.release()

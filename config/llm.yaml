@@ -19,7 +19,14 @@ llm:
   type_k: q4_0
   type_v: q4_0
   flash_attn: true
-  max_history_messages: 24
+  max_history_messages: 36
+  history_trim_to: 24
+  # Idle-time long-term memory stored in gitignored brain/memory.json (0 ms turn overhead).
+  memory_enabled: true
+  memory_path: brain/memory.json
+  memory_max_facts: 12
+  memory_idle_s: 30
+  memory_min_turns: 2
   # Sampling: 1.0 + no penalties made Gemma re-say "I am standing still" / gloomy
   # catchphrases. Repeat penalty hits the last ~64 tokens (previous reply).
   # Presence/frequency also count the system prompt, so keep them light or "Marvin"

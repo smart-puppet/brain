@@ -48,12 +48,19 @@ class Conversation:
   messages: list[LlmMessage] = field(default_factory=list)
   draft_user: str = ""
   max_history_messages: int = 24
+  history_trim_to: int | None = None
 
-  def trim_history(self, max_messages: int | None = None) -> None:
+  def trim_history(
+    self,
+    max_messages: int | None = None,
+    trim_to: int | None = None,
+  ) -> None:
     limit = self.max_history_messages if max_messages is None else max_messages
     if limit <= 0 or len(self.messages) <= limit:
       return
-    trimmed = self.messages[-limit:]
+    target = self.history_trim_to if trim_to is None else trim_to
+    keep = target if (target is not None and 0 < target < limit) else limit
+    trimmed = self.messages[-keep:]
     # Keep user/assistant alternation valid for chat templates like Gemma.
     while trimmed and trimmed[0].role != "user":
       trimmed = trimmed[1:]
