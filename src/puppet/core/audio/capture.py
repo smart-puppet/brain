@@ -356,7 +356,8 @@ class AudioPlayback:
     target = self.samples_written()
     if target <= 0:
       return True
-    device_s = self._frames_per_buffer / max(1, self._device_rate)
+    device_rate = getattr(self, "_device_rate", self.sample_rate)
+    device_s = self._frames_per_buffer / max(1, device_rate)
     if timeout is None:
       timeout = max(0.5, (target / max(1, self.sample_rate)) + device_s + 0.25)
     ok = self.wait_until_samples(target, timeout=timeout)

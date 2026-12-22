@@ -150,6 +150,30 @@ def fragment_bytes(*, rate: int, channels: int, sample_format: str, period_ms: i
   return frames * max(1, channels) * width
 
 
+def pulse_card_fragment_bytes(
+  *,
+  rate: int,
+  channels: int,
+  sample_format: str,
+  period_ms: int,
+  daemon_rate: int = 44100,
+) -> int:
+  """Compute ``fragment_size`` for ``module-alsa-card`` accounting for Pulse's daemon rate.
+
+  PulseAudio interprets ``module-alsa-card fragment_size`` against its default
+  daemon sample rate (44.1 kHz) and scales the resulting period duration down
+  when opening a 16 kHz sink (e.g. XVF3800), turning a 20 ms request into 7 ms
+  and causing ALSA underruns.
+  """
+  effective_rate = max(int(rate), int(daemon_rate))
+  return fragment_bytes(
+    rate=effective_rate,
+    channels=channels,
+    sample_format=sample_format,
+    period_ms=period_ms,
+  )
+
+
 def parse_pulse_sinks(text: str) -> list[PulseAlsaSink]:
   sinks: list[PulseAlsaSink] = []
   current: dict[str, str] = {}
@@ -210,12 +234,16 @@ def alsa_card_args_need_reload(args: str, *, fragment_size: int, fragments: int)
   if " tsched=no " not in lowered and " tsched=false " not in lowered:
     return True
   match = re.search(r"fragment_size=(\d+)", args)
-  if match is None or int(match.group(1)) > fragment_size * 2:
+  if match is None:
+    return True
+  current_frag = int(match.group(1))
+  if current_frag > fragment_size * 2 or current_frag < fragment_size // 2:
     return True
   match = re.search(r"fragments=(\d+)", args)
   if match is None:
     return True
-  return int(match.group(1)) > fragments * 2
+  current_periods = int(match.group(1))
+  return current_periods > fragments * 2 or current_periods < fragments
 
 
 def rewrite_alsa_card_args(args: str, *, fragment_size: int, fragments: int) -> str:
@@ -280,8 +308,8 @@ def configure_low_latency_alsa_output(audio_cfg: dict[str, Any] | None = None) -
   period / 2 s buffer. PortAudio ``frames_per_buffer`` never changes that.
   """
   cfg = audio_cfg or {}
-  period_ms = max(5, int(cfg.get("output_alsa_period_ms", 20)))
-  periods = max(2, int(cfg.get("output_alsa_periods", 3)))
+  period_ms = max(5, int(cfg.get("output_alsa_period_ms", 25)))
+  periods = max(2, int(cfg.get("output_alsa_periods", 4)))
   pin_respeaker_pulse_defaults()
   try:
     default_sink = _pactl("get-default-sink").strip()
@@ -300,7 +328,7 @@ def configure_low_latency_alsa_output(audio_cfg: dict[str, Any] | None = None) -
     logger.info("ALSA output buffer unchanged (sink %s is not module-alsa-card)", sink.name)
     return False
 
-  frag = fragment_bytes(
+  frag = pulse_card_fragment_bytes(
     rate=sink.rate,
     channels=sink.channels,
     sample_format=sink.sample_format,

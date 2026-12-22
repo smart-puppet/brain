@@ -6,6 +6,7 @@ from puppet.core.audio.alsa_latency import (
   parse_hw_params,
   parse_pulse_sinks,
   pick_respeaker_pulse_name,
+  pulse_card_fragment_bytes,
   rewrite_alsa_card_args,
 )
 
@@ -64,6 +65,16 @@ def test_parse_pulse_respeaker_sink() -> None:
 
 def test_fragment_bytes_20ms_16k_stereo() -> None:
   assert fragment_bytes(rate=16000, channels=2, sample_format="s16le", period_ms=20) == 1280
+
+
+def test_pulse_card_fragment_bytes_accounts_for_daemon_rate() -> None:
+  # 25ms at 44.1 kHz stereo s16le = 4408 bytes -> yields ~25ms at 16 kHz on XVF3800.
+  assert pulse_card_fragment_bytes(rate=16000, channels=2, sample_format="s16le", period_ms=25) == 4408
+  assert alsa_card_args_need_reload(
+    'device_id="0" tsched=no fragment_size=1280 fragments=3',
+    fragment_size=4408,
+    fragments=4,
+  )
 
 
 def test_rewrite_disables_tsched_and_sets_short_period() -> None:

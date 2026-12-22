@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 from typing import Any
 
@@ -59,6 +60,8 @@ class Orchestrator:
   ) -> None:
     self.config = config
     self.bus = bus or EventBus()
+    self._state_lock = threading.RLock()
+    self._stt_lock = threading.RLock()
     self.state = PipelineState.IDLE
     self.conversation = Conversation()
 
@@ -172,12 +175,18 @@ class Orchestrator:
     self._play_announce_active = False
     self._respeaker_cfg = audio_cfg.get("respeaker", {}) or {}
     self._trust_aec = bool(self._respeaker_cfg.get("trust_aec", False))
+    self._aec_barge_in = bool(self._respeaker_cfg.get("aec_barge_in", False))
     self._pause_tts_on_speech = bool(self._respeaker_cfg.get("pause_tts_on_speech", False))
-    # Pause/probe barge-in is for bleed without hardware AEC. With trust_aec, Silero
-    # speech during TTS cancels the reply directly (mic is already far-end cancelled).
+    # Pause/probe barge-in is for bleed without hardware AEC. With trust_aec,
+    # half-duplex is default (aec_barge_in=false) to prevent self-interruptions.
     self._respeaker_interrupt_enabled = bool(
       self._respeaker_cfg.get("interrupt_while_speaking", not self._trust_aec)
     ) and not self._trust_aec
+    default_cooldown_ms = 250 if self._trust_aec else 0
+    self._post_reply_cooldown_s = max(
+      0, int(puppet_cfg.get("post_reply_cooldown_ms", default_cooldown_ms))
+    ) / 1000.0
+    self._post_reply_cooldown_until = 0.0
     if self._trust_aec:
       self._echo_quiet_s = 0.0
       self._post_reply_echo_s = 0.0
@@ -373,11 +382,7 @@ class Orchestrator:
           cmd_topic=str(mqtt_cfg.get("play_cmd_topic", "robot/play/cmd")),
           status_topic=str(mqtt_cfg.get("play_status_topic", "robot/play/status")),
           speeds_topic=str(mqtt_cfg.get("play_speeds_topic", "robot/play/speeds")),
-          busy_fn=lambda: (
-            self._reply_in_progress
-            or self.state != PipelineState.LISTENING
-            or self._user_speaking_now()
-          ),
+          busy_fn=self._is_voice_busy,
           heading_fn=self._play_heading_error,
           announce_fn=self._announce_play_event,
         )
@@ -492,12 +497,33 @@ class Orchestrator:
       return False
     return self._text_looks_like_tts_echo(draft)
 
+  def _stt_feed(self, pcm: np.ndarray, sample_rate: int) -> TranscriptSegment | None:
+    with self._stt_lock:
+      return self.stt.feed(pcm, sample_rate)
+
+  def _stt_finalize(self) -> TranscriptSegment | None:
+    with self._stt_lock:
+      return self.stt.finalize()
+
+  def _stt_reset(self) -> None:
+    with self._stt_lock:
+      self.stt.reset()
+
+  def _is_voice_busy(self) -> bool:
+    with self._state_lock:
+      return (
+        self._reply_in_progress
+        or self.state != PipelineState.LISTENING
+        or self._user_speaking_now()
+      )
+
   def _reply_still_active(self) -> bool:
-    return (
-      self._reply_in_progress
-      or self._worker.active
-      or self._tts_pipeline.is_busy()
-    )
+    with self._state_lock:
+      return (
+        self._reply_in_progress
+        or self._worker.active
+        or self._tts_pipeline.is_busy()
+      )
 
   def _user_speaking_now(self) -> bool:
     if self._speech_active:
@@ -511,57 +537,69 @@ class Orchestrator:
 
   def _clear_fresh_speech_gate(self) -> None:
     """Open the mic after post-reply echo guard without clipping an active utterance."""
-    self._await_fresh_speech = False
-    self._speech_during_guard = False
-    self.conversation.draft_user = ""
-    self.stt.reset()
-    self._latency.clear_speech_window()
-    if time.monotonic() >= self._echo_quiet_until:
-      self._recent_tts_phrases.clear()
-      self._spoken_reply_corpus = ""
+    with self._state_lock:
+      self._await_fresh_speech = False
+      self._speech_during_guard = False
+      self.conversation.draft_user = ""
+      self._latency.clear_speech_window()
+      if time.monotonic() >= self._echo_quiet_until:
+        self._recent_tts_phrases.clear()
+        self._spoken_reply_corpus = ""
+    self._stt_reset()
 
   def _begin_clean_stt_utterance(self) -> None:
     """New user turn: drop TTS leftover in the streaming decoder, keep pre-roll."""
-    self.conversation.draft_user = ""
-    self._last_stt_at = 0.0
-    self.stt.reset()
+    with self._state_lock:
+      self.conversation.draft_user = ""
+      self._last_stt_at = 0.0
+    self._stt_reset()
     self._flush_stt_pre_roll()
 
   def _resume_open_listen(self) -> None:
-    """Reopen the mic immediately (ReSpeaker AEC — no post-reply echo gate)."""
-    self._await_fresh_speech = False
-    self._speech_during_guard = False
-    self._echo_quiet_until = 0.0
-    self._echo_unlock_after = 0.0
-    self._await_fresh_since = 0.0
-    self.conversation.draft_user = ""
-    self._last_stt_at = 0.0
-    self._stt_tail_until = 0.0
-    self.stt.reset()
-    self._flush_stt_pre_roll()
-    self._latency.clear_speech_window()
+    """Reopen the mic after a reply (short acoustic cooldown, clean VAD/STT/pre-roll)."""
+    with self._state_lock:
+      self._await_fresh_speech = False
+      self._speech_during_guard = False
+      self._echo_quiet_until = 0.0
+      self._echo_unlock_after = 0.0
+      self._await_fresh_since = 0.0
+      self._speech_active = False
+      self.conversation.draft_user = ""
+      self._last_stt_at = 0.0
+      self._stt_tail_until = 0.0
+      self._pending_stt_eou = False
+      self._post_reply_cooldown_until = (
+        time.monotonic() + self._post_reply_cooldown_s
+        if self._post_reply_cooldown_s > 0
+        else 0.0
+      )
+      self._stt_pre_roll.clear()
+      self._latency.clear_speech_window()
+    self._vad.reset()
+    self._stt_reset()
 
   def _enter_post_reply_listen(self) -> None:
     """After a reply: either open immediately (AEC) or gate bleed (regular mic)."""
     if self._trust_aec or (self._post_reply_echo_s <= 0 and self._echo_quiet_s <= 0):
       self._resume_open_listen()
       return
-    held = self._speech_during_guard or self._user_speaking_now()
-    self._mark_echo_risk(duration_s=self._post_reply_echo_s)
-    self._await_fresh_speech = True
-    self._await_fresh_since = time.monotonic()
-    self._echo_unlock_after = time.monotonic() + 0.4
-    self.conversation.draft_user = ""
-    self._last_stt_at = 0.0
-    self._stt_tail_until = 0.0
-    self.stt.reset()
-    if held:
-      # Keep overlapping speech (bonjour over "found you") for the next unlock.
-      self._speech_during_guard = True
-    else:
-      self._speech_during_guard = False
-      self._stt_pre_roll.clear()
-    self._latency.clear_speech_window()
+    with self._state_lock:
+      held = self._speech_during_guard or self._user_speaking_now()
+      self._mark_echo_risk(duration_s=self._post_reply_echo_s)
+      self._await_fresh_speech = True
+      self._await_fresh_since = time.monotonic()
+      self._echo_unlock_after = time.monotonic() + 0.4
+      self.conversation.draft_user = ""
+      self._last_stt_at = 0.0
+      self._stt_tail_until = 0.0
+      if held:
+        # Keep overlapping speech (bonjour over "found you") for the next unlock.
+        self._speech_during_guard = True
+      else:
+        self._speech_during_guard = False
+        self._stt_pre_roll.clear()
+      self._latency.clear_speech_window()
+    self._stt_reset()
 
   def _speak_ready_prompt(self) -> None:
     """Say the localized ready-to-listen line once at streaming startup."""
@@ -633,7 +671,7 @@ class Orchestrator:
     if self._playback is not None:
       self._playback.resume()
     self.conversation.draft_user = ""
-    self.stt.reset()
+    self._stt_reset()
     # TTS bleed is still in the mic; do not immediately pause again.
     self._barge_in_cooldown_until = time.monotonic() + self._barge_in_cooldown_s
     logger.info("Interrupt probe classified as noise — resuming reply playback")
@@ -662,8 +700,9 @@ class Orchestrator:
     self.bus.emit("playback_cancelled")
 
   def _set_state(self, state: PipelineState) -> None:
-    prev = self.state
-    self.state = state
+    with self._state_lock:
+      prev = self.state
+      self.state = state
     if state == PipelineState.LISTENING and prev != PipelineState.LISTENING:
       self._mouth.clear_sync()
       # Keep the startup open pose until after the first reply.
@@ -743,10 +782,10 @@ class Orchestrator:
       return
     pre = self._stt_pre_roll.read_latest(self._stt_pre_roll.filled)
     self._stt_pre_roll.clear()
-    self.stt.feed(pre, self._stt_rate)
+    self._stt_feed(pre, self._stt_rate)
 
   def _process_mic_chunk(self, mic: np.ndarray, sample_rate: int) -> TranscriptSegment | None:
-    return self.stt.feed(mic, sample_rate)
+    return self._stt_feed(mic, sample_rate)
 
   def _generation_active(self) -> bool:
     return self._worker.active or self.state in (PipelineState.THINKING, PipelineState.SPEAKING)
@@ -868,6 +907,9 @@ class Orchestrator:
     self._clear_fresh_speech_gate()
     logger.warning("Fresh-speech wait timed out — resuming capture")
 
+  def _in_post_reply_cooldown(self) -> bool:
+    return self._post_reply_cooldown_until > 0 and time.monotonic() < self._post_reply_cooldown_until
+
   def _handle_vad_events(self, mic: np.ndarray) -> bool:
     events = self._vad.feed(mic)
     for event in events:
@@ -876,12 +918,12 @@ class Orchestrator:
         self._respeaker_doa.clear_utterance()
         if (
           self._trust_aec
+          and self._aec_barge_in
           and self._tts_playback_active
           and not self._play_announce_active
+          and self._barge_in_allowed()
         ):
-          # Hardware AEC: speech while Piper is playing is the user. Do not cancel
-          # during THINKING — Silero often retriggers on the same utterance that
-          # started the reply and would abort before any audio plays.
+          # Optional AEC barge-in when explicitly enabled via respeaker.aec_barge_in.
           logger.info("Speech during TTS (AEC) — cancelling reply")
           self._cancel_reply()
         elif (
@@ -891,14 +933,30 @@ class Orchestrator:
         ):
           self._speech_during_guard = True
         if self.state == PipelineState.LISTENING:
+          if self._in_post_reply_cooldown():
+            continue
           if self._await_fresh_speech:
             if self._tts_playback_active or time.monotonic() < self._echo_unlock_after:
               continue
             self._clear_fresh_speech_gate()
-          # New user turn only — do not reset during THINKING/SPEAKING (echo triggers VAD).
-          self._latency.reset()
-          self._trace.reset()
-          self._begin_clean_stt_utterance()
+          now = time.monotonic()
+          continuing_turn = (
+            self._stt_tail_until > 0
+            or (
+              bool(self.conversation.draft_user.strip())
+              and self._last_stt_at > 0
+              and now - self._last_stt_at < max(self._stt_tail_s, self._stt_gap_s) + 0.5
+            )
+          )
+          if continuing_turn:
+            # Child paused briefly mid-sentence: keep accumulating into the live draft.
+            self._stt_tail_until = 0.0
+            self._pending_stt_eou = False
+          else:
+            # New user turn only — do not reset during THINKING/SPEAKING (echo triggers VAD).
+            self._latency.reset()
+            self._trace.reset()
+            self._begin_clean_stt_utterance()
         if self.state != PipelineState.LISTENING and (
           self._respeaker_interrupt_active or self.state == PipelineState.THINKING
         ):
@@ -906,8 +964,9 @@ class Orchestrator:
         self.bus.emit("vad_start")
       elif event.kind == "end":
         self._speech_active = False
-        self._stt_tail_until = time.monotonic() + self._stt_tail_s
-        self._latency.mark_vad_end()
+        if self.state == PipelineState.LISTENING and not self._in_post_reply_cooldown():
+          self._stt_tail_until = time.monotonic() + self._stt_tail_s
+          self._latency.mark_vad_end()
         self.bus.emit("vad_end")
 
     return False
@@ -920,7 +979,9 @@ class Orchestrator:
     # Never transcribe during playback unless we have paused for a barge-in probe.
     if self.state == PipelineState.SPEAKING:
       return False
-    if self.state == PipelineState.LISTENING and self._echo_suppresses_stt_draft():
+    if self.state == PipelineState.LISTENING and (
+      self._echo_suppresses_stt_draft() or self._in_post_reply_cooldown()
+    ):
       return False
     if not self._gate_stt:
       return True
@@ -996,7 +1057,7 @@ class Orchestrator:
       logger.info("Ignoring STT draft that matches recent TTS: %r", draft)
       self.conversation.draft_user = ""
       self._last_stt_at = 0.0
-      self.stt.reset()
+      self._stt_reset()
       return False
     if self._user_speaking():
       quiet_s = max(self._stt_gap_s, self._stt_tail_s, 0.8)
@@ -1028,7 +1089,7 @@ class Orchestrator:
     # Do not tear down the STT stream mid-reply; barge-in still needs it.
     if self._generation_active():
       return
-    final = self.stt.finalize()
+    final = self._stt_finalize()
     if final and final.text:
       self._on_transcript(final)
     elif final and final.end_of_utterance:
@@ -1036,13 +1097,24 @@ class Orchestrator:
     if self._pending_stt_eou:
       self._pending_stt_eou = False
       self._on_stt_eou()
+    elif (
+      self.state == PipelineState.LISTENING
+      and not self._generation_active()
+      and not self._await_fresh_speech
+      and not self._echo_suppresses_stt_draft()
+      and not self._in_post_reply_cooldown()
+      and not self._user_speaking()
+      and self._can_start_generation()
+    ):
+      # Stream is already finalized; start LLM immediately without extra stt_gap_s wait.
+      self._start_generation()
     else:
       self._tick_gap()
 
   def _tick_gap(self) -> None:
     if self.state != PipelineState.LISTENING:
       return
-    if self._await_fresh_speech or self._echo_suppresses_stt_draft():
+    if self._await_fresh_speech or self._echo_suppresses_stt_draft() or self._in_post_reply_cooldown():
       return
     if self._stt_tail_blocking():
       return
@@ -1067,7 +1139,8 @@ class Orchestrator:
     suspend = getattr(self.stt, "suspend", None)
     if suspend is None:
       return
-    suspend()
+    with self._stt_lock:
+      suspend()
     self._stt_suspended = True
 
   def _resume_stt_after_llm(self) -> None:
@@ -1075,7 +1148,8 @@ class Orchestrator:
       return
     resume = getattr(self.stt, "resume", None)
     if resume is not None:
-      resume()
+      with self._stt_lock:
+        resume()
     self._stt_suspended = False
 
   def _start_generation(self) -> None:
@@ -1673,14 +1747,14 @@ class Orchestrator:
   def _end_stt_turn(self) -> None:
     """Flush and close the streaming STT session after a completed reply."""
     try:
-      final = self.stt.finalize()
+      final = self._stt_finalize()
       if final and final.text.strip() and not self._is_stt_noise_tail(final.text):
         logger.debug("STT tail after turn (ignored): %r", final.text)
     except Exception:
       logger.exception("STT finalize failed after generation; forcing reset")
-      self.stt.reset()
+      self._stt_reset()
       return
-    self.stt.reset()
+    self._stt_reset()
 
   def _on_tts_phrase_begin(self, text: str) -> None:
     self._recent_tts_phrases.append(text)
@@ -1852,7 +1926,11 @@ class Orchestrator:
       segment = self._process_mic_chunk(mic, sample_rate)
       if segment:
         self._on_transcript(segment)
-    else:
+    elif (
+      self.state == PipelineState.LISTENING
+      and not self._tts_playback_active
+      and not self._in_post_reply_cooldown()
+    ):
       self._stt_pre_roll.write(mic)
 
     self._tick_gap()
@@ -1866,7 +1944,7 @@ class Orchestrator:
     while time.monotonic() < deadline:
       chunk = self._capture.read()
       self._handle_audio_chunk(chunk.samples, chunk.sample_rate)
-    final = self.stt.finalize()
+    final = self._stt_finalize()
     if final:
       self._on_transcript(final)
     self._tick_gap()
@@ -1892,7 +1970,8 @@ class Orchestrator:
   def close(self) -> None:
     self._worker.stop()
     self._tts_pipeline.stop()
-    self.stt.close()
+    with self._stt_lock:
+      self.stt.close()
     if hasattr(self.llm, "close"):
       self.llm.close()
     if self._capture:

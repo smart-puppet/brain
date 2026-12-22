@@ -12,13 +12,14 @@ llm:
   model_path: models/llm/Gemma-4-E2B-it-fraQtl-HiFi-Q4_K_M.gguf
   # Tried: models/llm/Qwen3.5-2B-Q4_K_M.gguf
   # Tried: models/llm/Qwen3.5-0.8B-Q4_K_M.gguf
-  n_ctx: 8192
+  n_ctx: 3072
   n_gpu_layers: -1
   n_batch: 128
   n_threads: 1
-  type_k: q8_0
-  type_v: q8_0
+  type_k: q4_0
+  type_v: q4_0
   flash_attn: true
+  max_history_messages: 24
   # Sampling: 1.0 + no penalties made Gemma re-say "I am standing still" / gloomy
   # catchphrases. Repeat penalty hits the last ~64 tokens (previous reply).
   # Presence/frequency also count the system prompt, so keep them light or "Marvin"

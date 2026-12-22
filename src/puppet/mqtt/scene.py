@@ -366,7 +366,7 @@ class SceneIngest:
           return
       else:
         return
-    now = time.time()
+    now = time.monotonic()
     with self._lock:
       self._scene = payload
       self._hint = str(payload.get("hint") or "")
@@ -381,7 +381,7 @@ class SceneIngest:
     self, scene: dict[str, Any], *, age_s: float = 0.0, from_look: bool = False
   ) -> None:
     """Update the cache from a scene dict (e.g. copied from the play ingest)."""
-    now = time.time() - max(0.0, float(age_s))
+    now = time.monotonic() - max(0.0, float(age_s))
     objs = scene.get("objects") or []
     with self._lock:
       self._scene = dict(scene)
@@ -399,7 +399,7 @@ class SceneIngest:
     with self._lock:
       if self._ts <= 0:
         return 9999.0
-      return time.time() - self._ts
+      return max(0.0, time.monotonic() - self._ts)
 
   def request_capture(
     self,
@@ -425,13 +425,13 @@ class SceneIngest:
       except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc), "req_id": req_id}
 
-      deadline = time.time() + timeout
-      while time.time() < deadline:
+      deadline = time.monotonic() + timeout
+      while time.monotonic() < deadline:
         with self._lock:
           scene = dict(self._scene)
         if scene.get("req_id") == req_id:
           return {"ok": True, **scene}
-        remaining = deadline - time.time()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
           break
         self._scene_event.wait(timeout=min(0.25, remaining))
@@ -461,7 +461,7 @@ class SceneIngest:
     with self._lock:
       objects = list(self._objects)
       hint = self._hint
-      age = time.time() - self._ts
+      age = 9999.0 if self._ts <= 0 else max(0.0, time.monotonic() - self._ts)
       from_look = self._from_look
 
     # No CameraJSON on ordinary chat. Gemma looks only if they asked what it sees.
@@ -524,7 +524,7 @@ class SceneIngest:
     """Kid-friendly spoken line from the latest objects (never raw CameraJSON)."""
     with self._lock:
       objects = list(self._objects)
-      age = time.time() - self._ts
+      age = 9999.0 if self._ts <= 0 else max(0.0, time.monotonic() - self._ts)
 
     lang = (lang or "en").lower()[:2]
     if age > 8.0 and not objects:

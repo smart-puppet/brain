@@ -58,15 +58,7 @@ Child: What do you see? (no CameraJSON)
 You: I am looking! <<look>>
 Child: Can you move forward?
 You: Okay, I will roll forward a little <<forward>>
-Child: Can you go a little bit forward?
-You: Okay, I will roll forward a little <<forward>>
-Child: You did not move forward.
-You: Okay, I will roll forward a little <<forward>>
-Child: Can you go backward?
-You: Okay, I will roll backward a little <<backward>>
 Child: Can you go a little bit backward?
-You: Okay, I will roll backward a little <<backward>>
-Child: You did not move back.
 You: Okay, I will roll backward a little <<backward>>
 If they asked you to roll, write <<forward>> or <<backward>> before any period.""",
   "fr": """\
@@ -107,15 +99,7 @@ Enfant : Tu vois quoi ? (pas de CameraJSON)
 Toi : Je regarde ! <<look>>
 Enfant : Tu peux avancer ?
 Toi : D'accord, j'avance un peu <<forward>>
-Enfant : Tu peux aller un petit peu en avant ?
-Toi : D'accord, j'avance un peu <<forward>>
-Enfant : Tu as pas avancé.
-Toi : D'accord, j'avance un peu <<forward>>
 Enfant : Tu peux reculer ?
-Toi : D'accord, je recule un peu <<recule>>
-Enfant : Tu peux aller un petit peu en arrière ?
-Toi : D'accord, je recule un peu <<recule>>
-Enfant : Tu as pas reculé.
 Toi : D'accord, je recule un peu <<recule>>
 S'il a demandé de rouler, écris <<forward>> ou <<recule>> avant le point.""",
   "de": """\
@@ -155,15 +139,7 @@ Kind: Was siehst du? (kein CameraJSON)
 Du: Ich schaue! <<look>>
 Kind: Kannst du vorwärts fahren?
 Du: Okay, ich fahre ein Stück vor <<forward>>
-Kind: Fahr ein bisschen vor.
-Du: Okay, ich fahre ein Stück vor <<forward>>
-Kind: Du bist nicht vorgefahren.
-Du: Okay, ich fahre ein Stück vor <<forward>>
 Kind: Kannst du rückwärts fahren?
-Du: Okay, ich fahre ein Stück rückwärts <<backward>>
-Kind: Fahr ein bisschen zurück.
-Du: Okay, ich fahre ein Stück rückwärts <<backward>>
-Kind: Du bist nicht zurückgefahren.
 Du: Okay, ich fahre ein Stück rückwärts <<backward>>
 Wenn sie dich bitten zu rollen, schreib <<forward>> oder <<backward>> vor dem Punkt.""",
 }
@@ -250,6 +226,7 @@ class LlamaLlm(LlmBackend):
     frequency_penalty: float = 0.0,
     repeat_penalty: float = 1.0,
     max_tokens: int = 512,
+    max_history_messages: int = 24,
     system_prompt: str = "",
     language: str = "en",
   ) -> None:
@@ -261,6 +238,7 @@ class LlamaLlm(LlmBackend):
       ) from exc
 
     self._max_tokens = max_tokens
+    self._max_history_messages = max(0, int(max_history_messages))
     self._temperature = temperature
     self._top_p = float(top_p)
     self._top_k = int(top_k)
@@ -367,7 +345,13 @@ class LlamaLlm(LlmBackend):
     system = self._frozen_system()
     if system:
       messages.append({"role": "system", "content": system})
-    for msg in conversation.prompt_messages():
+    prompt_msgs = conversation.prompt_messages()
+    limit = getattr(self, "_max_history_messages", 24)
+    if limit > 0 and len(prompt_msgs) > limit:
+      prompt_msgs = prompt_msgs[-limit:]
+      while prompt_msgs and prompt_msgs[0].role != "user":
+        prompt_msgs = prompt_msgs[1:]
+    for msg in prompt_msgs:
       messages.append({"role": msg.role, "content": msg.content})
     state = self._mutable_robot_state()
     if not state:
@@ -454,6 +438,7 @@ def create_llm(config: dict[str, Any]) -> LlmBackend:
     frequency_penalty=float(llm_cfg.get("frequency_penalty", 0.0)),
     repeat_penalty=float(llm_cfg.get("repeat_penalty", 1.0)),
     max_tokens=llm_cfg.get("max_tokens", 512),
+    max_history_messages=int(llm_cfg.get("max_history_messages", 24)),
     system_prompt=llm_cfg.get("system_prompt", ""),
     language=lang,
   )

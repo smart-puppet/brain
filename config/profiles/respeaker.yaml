@@ -8,7 +8,8 @@ audio:
   # finishes, so the mic loop never starts). Pulse resamples 22.05 → 16 kHz.
   output_channels: 2
   respeaker:
-    trust_aec: true              # mic is AEC-cleaned → no echo gates / pause-probe barge-in
+    trust_aec: true              # mic is AEC-cleaned → no long echo gates / pause-probe barge-in
+    aec_barge_in: false          # half-duplex during normal replies prevents self-interruption
     usb_reset_on_start: always   # auto | always | never
     reset_method: all            # firmware | usb_port | usb_cycle | both | all
     settle_ms: 3000
@@ -31,7 +32,8 @@ vad:
 
 puppet:
   barge_in_enabled: false        # RMS barge-in is for regular-mic only
-  # No post-reply echo / fresh-speech gate — AEC already removed TTS from the mic.
+  # Short post-reply cooldown absorbs room reverb / ALSA tail / servo click.
+  post_reply_cooldown_ms: 250
   echo_quiet_ms: 0
   post_reply_echo_ms: 0
   fresh_speech_timeout_ms: 0

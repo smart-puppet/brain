@@ -47,12 +47,25 @@ class TurnSnapshot:
 class Conversation:
   messages: list[LlmMessage] = field(default_factory=list)
   draft_user: str = ""
+  max_history_messages: int = 24
+
+  def trim_history(self, max_messages: int | None = None) -> None:
+    limit = self.max_history_messages if max_messages is None else max_messages
+    if limit <= 0 or len(self.messages) <= limit:
+      return
+    trimmed = self.messages[-limit:]
+    # Keep user/assistant alternation valid for chat templates like Gemma.
+    while trimmed and trimmed[0].role != "user":
+      trimmed = trimmed[1:]
+    self.messages = trimmed
 
   def add_user(self, text: str) -> None:
     self.messages.append(LlmMessage(role="user", content=text))
+    self.trim_history()
 
   def add_assistant(self, text: str) -> None:
     self.messages.append(LlmMessage(role="assistant", content=text))
+    self.trim_history()
 
   def append_draft(self, text: str) -> None:
     self.draft_user += text

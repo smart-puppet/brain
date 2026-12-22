@@ -982,9 +982,33 @@ def test_trust_aec_skips_fresh_speech_gate() -> None:
   assert orch._echo_quiet_until == 0.0
 
 
-def test_trust_aec_cancels_on_silero_during_tts() -> None:
+def test_trust_aec_half_duplex_by_default_does_not_self_interrupt() -> None:
   cfg = _base_cfg()
   cfg["audio"]["respeaker"] = {"trust_aec": True}
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  vad = StartOnceVad()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=vad)
+  )
+  fake_playback = FakePlayback(busy=True)
+  orch._tts_pipeline = fake_playback  # type: ignore[assignment]
+  orch._worker._phrase_playback = fake_playback
+  orch._reply_in_progress = True
+  orch._tts_playback_active = True
+  orch._set_state(PipelineState.SPEAKING)
+
+  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
+  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
+
+  assert fake_playback.stop_calls == 0
+  assert orch.state == PipelineState.SPEAKING
+  assert orch._reply_in_progress
+
+
+def test_trust_aec_cancels_on_silero_during_tts_when_opted_in() -> None:
+  cfg = _base_cfg()
+  cfg["audio"]["respeaker"] = {"trust_aec": True, "aec_barge_in": True}
+  cfg["puppet"]["barge_in_grace_ms"] = 0
   cfg["vad"] = {"enabled": True, "gate_stt": True}
   vad = StartOnceVad()
   orch = _with_fake_playback(
@@ -1004,6 +1028,79 @@ def test_trust_aec_cancels_on_silero_during_tts() -> None:
   assert orch.state == PipelineState.LISTENING
   assert not orch._await_fresh_speech
   assert not orch._reply_in_progress
+
+
+def test_vad_restart_during_tail_preserves_draft() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  vad = StartOnceVad()
+  fake_stt = FakeStt()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=fake_stt, llm=FakeLlm(), tts=FakeTts(), vad=vad)
+  )
+  orch._set_state(PipelineState.LISTENING)
+  orch.conversation.draft_user = "Hallo Elmo"
+  orch._last_stt_at = time.monotonic()
+  orch._stt_tail_until = time.monotonic() + 0.5
+  resets_before = fake_stt.reset_calls
+
+  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
+  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
+
+  assert orch.conversation.draft_user == "Hallo Elmo"
+  assert fake_stt.reset_calls == resets_before
+  assert orch._stt_tail_until == 0.0
+
+
+def test_stt_tail_finalize_starts_generation_without_gap_wait() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  cfg["puppet"]["stt_gap_ms"] = 5000
+  cfg["puppet"]["stt_tail_ms"] = 160
+  gated_vad = GatedVad()
+  gated_vad._speech = False
+
+  class FinalizingStt(FakeStt):
+    def finalize(self) -> TranscriptSegment | None:
+      self.finalize_calls += 1
+      return TranscriptSegment(text=" Elmo", is_final=True, end_of_utterance=False)
+
+  stt = FinalizingStt()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=gated_vad)
+  )
+  orch._set_state(PipelineState.LISTENING)
+  orch.conversation.draft_user = "Hallo"
+  orch._last_stt_at = time.monotonic()
+  orch._stt_tail_until = time.monotonic() - 0.01
+
+  orch._tick_stt_tail()
+  _wait_for_generation(orch)
+
+  assert stt.finalize_calls >= 1
+  assert orch.conversation.messages[-2].content == "Hallo Elmo"
+  assert orch.conversation.messages[-1].content == "Hello there."
+
+
+def test_post_reply_cooldown_blocks_immediate_stt_and_preroll() -> None:
+  cfg = _base_cfg()
+  cfg["audio"]["respeaker"] = {"trust_aec": True}
+  cfg["puppet"]["post_reply_cooldown_ms"] = 300
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  gated_vad = GatedVad()
+  gated_vad._speech = True
+  fake_stt = FakeStt()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=fake_stt, llm=FakeLlm(), tts=FakeTts(), vad=gated_vad)
+  )
+  orch._set_state(PipelineState.LISTENING)
+  orch._enter_post_reply_listen()
+  assert orch._in_post_reply_cooldown()
+
+  orch._handle_audio_chunk(np.full(320, 0.1, dtype=np.float32), 16000)
+
+  assert fake_stt.fed_chunks == 0
+  assert orch._stt_pre_roll.filled == 0
 
 
 def test_trust_aec_does_not_cancel_while_thinking() -> None:

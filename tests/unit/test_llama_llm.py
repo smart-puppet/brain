@@ -113,3 +113,38 @@ def test_frozen_system_uses_active_language() -> None:
   assert frozen.startswith("Tu es Kace.")
   assert "cache-cache" in frozen
   assert "hide-and-seek" not in frozen
+
+
+def test_conversation_trims_rolling_history_preserving_user_start() -> None:
+  from puppet.core.types import Conversation
+
+  conv = Conversation(max_history_messages=4)
+  for i in range(5):
+    conv.add_user(f"u{i}")
+    conv.add_assistant(f"a{i}")
+  assert len(conv.messages) == 4
+  assert conv.messages[0].role == "user"
+  assert [m.content for m in conv.messages] == ["u3", "a3", "u4", "a4"]
+
+
+def test_build_messages_caps_history_window() -> None:
+  from puppet.core.types import Conversation
+  from puppet.llm.llama import _VISION_INSTRUCTIONS
+
+  llm = LlamaLlm.__new__(LlamaLlm)
+  llm._system_prompt = "You are Kace."
+  llm._vision_instructions = _VISION_INSTRUCTIONS
+  llm._vision_hint_fn = None
+  llm._max_history_messages = 4
+
+  conv = Conversation(max_history_messages=0)
+  for i in range(5):
+    conv.add_user(f"u{i}")
+    conv.add_assistant(f"a{i}")
+  conv.append_draft("latest")
+  messages = llm._build_messages(conv)
+  # system + last 3 or 4 messages ending with latest user prompt
+  assert messages[0]["role"] == "system"
+  assert messages[1]["role"] == "user"
+  assert messages[-1] == {"role": "user", "content": "latest"}
+  assert len(messages) <= 5
