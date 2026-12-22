@@ -176,6 +176,15 @@ class Orchestrator:
     self._respeaker_cfg = audio_cfg.get("respeaker", {}) or {}
     self._trust_aec = bool(self._respeaker_cfg.get("trust_aec", False))
     self._aec_barge_in = bool(self._respeaker_cfg.get("aec_barge_in", False))
+    self._aec_barge_in_hold_s = max(
+      0, int(self._respeaker_cfg.get("aec_barge_in_hold_ms", 400))
+    ) / 1000.0
+    self._aec_barge_in_min_rms = float(
+      self._respeaker_cfg.get("aec_barge_in_min_rms", 0.015)
+    )
+    self._aec_barge_in_since = 0.0
+    barge_roll_ms = max(pre_roll_ms, int(self._aec_barge_in_hold_s * 1000) + 200)
+    self._barge_in_pre_roll = RingBuffer(self._stt_rate * barge_roll_ms // 1000)
     self._pause_tts_on_speech = bool(self._respeaker_cfg.get("pause_tts_on_speech", False))
     # Pause/probe barge-in is for bleed without hardware AEC. With trust_aec,
     # half-duplex is default (aec_barge_in=false) to prevent self-interruptions.
@@ -555,7 +564,12 @@ class Orchestrator:
     self._stt_reset()
     self._flush_stt_pre_roll()
 
-  def _resume_open_listen(self) -> None:
+  def _resume_open_listen(
+    self,
+    *,
+    skip_cooldown: bool = False,
+    reset_vad: bool = True,
+  ) -> None:
     """Reopen the mic after a reply (short acoustic cooldown, clean VAD/STT/pre-roll)."""
     with self._state_lock:
       self._await_fresh_speech = False
@@ -563,19 +577,22 @@ class Orchestrator:
       self._echo_quiet_until = 0.0
       self._echo_unlock_after = 0.0
       self._await_fresh_since = 0.0
-      self._speech_active = False
+      if reset_vad:
+        self._speech_active = False
       self.conversation.draft_user = ""
       self._last_stt_at = 0.0
       self._stt_tail_until = 0.0
       self._pending_stt_eou = False
+      self._aec_barge_in_since = 0.0
       self._post_reply_cooldown_until = (
         time.monotonic() + self._post_reply_cooldown_s
-        if self._post_reply_cooldown_s > 0
+        if not skip_cooldown and self._post_reply_cooldown_s > 0
         else 0.0
       )
       self._stt_pre_roll.clear()
       self._latency.clear_speech_window()
-    self._vad.reset()
+    if reset_vad:
+      self._vad.reset()
     self._stt_reset()
 
   def _enter_post_reply_listen(self) -> None:
@@ -616,12 +633,21 @@ class Orchestrator:
       logger.warning("Ready prompt still playing after 12s — continuing to listen")
       self._tts_pipeline.stop()
       self._abort_playback()
+    else:
+      self._drain_playback()
     self._reply_in_progress = False
     self._stop_tts_playback()
     self._set_state(PipelineState.LISTENING)
     self._enter_post_reply_listen()
 
-  def _cancel_reply(self) -> None:
+  def _drain_playback(self) -> None:
+    if self._playback is None:
+      return
+    drain = getattr(self._playback, "drain", None)
+    if callable(drain):
+      drain()
+
+  def _cancel_reply(self, *, keep_barge_in_audio: bool = False) -> None:
     """Hard-stop LLM + TTS playback and return to open listening."""
     if not self._reply_still_active():
       return
@@ -635,10 +661,23 @@ class Orchestrator:
     self._resume_stt_after_llm()
     self._playback_started_at = 0.0
     self._barge_clean_since = 0.0
+    self._aec_barge_in_since = 0.0
     self._set_state(PipelineState.LISTENING)
     if self._trust_aec:
-      self._resume_open_listen()
+      self._resume_open_listen(
+        skip_cooldown=keep_barge_in_audio,
+        reset_vad=not keep_barge_in_audio,
+      )
+      if keep_barge_in_audio and self._barge_in_pre_roll.filled > 0:
+        barge_pcm = self._barge_in_pre_roll.read_latest(self._barge_in_pre_roll.filled)
+        self._barge_in_pre_roll.clear()
+        segment = self._stt_feed(barge_pcm, self._stt_rate)
+        if segment:
+          self._on_transcript(segment)
+      else:
+        self._barge_in_pre_roll.clear()
     else:
+      self._barge_in_pre_roll.clear()
       self._enter_post_reply_listen()
       self._vad.reset()
     self._latency.reset()
@@ -826,6 +865,47 @@ class Orchestrator:
 
     return mic_rms >= threshold
 
+  def _tick_aec_barge_in(self, mic: np.ndarray) -> bool:
+    """Cancel an active AEC reply only after sustained user speech (e.g. interrupting a story)."""
+    if (
+      not self._trust_aec
+      or not self._aec_barge_in
+      or not self._tts_playback_active
+      or not self._reply_still_active()
+      or self._play_announce_active
+      or not self._barge_in_allowed()
+    ):
+      if self._aec_barge_in_since > 0:
+        self._aec_barge_in_since = 0.0
+        self._barge_in_pre_roll.clear()
+      return False
+
+    speaking = self._user_speaking_now() and self._last_mic_rms >= self._aec_barge_in_min_rms
+    if not speaking:
+      if self._aec_barge_in_since > 0:
+        self._aec_barge_in_since = 0.0
+        self._barge_in_pre_roll.clear()
+      return False
+
+    self._barge_in_pre_roll.write(mic)
+    now = time.monotonic()
+    if self._aec_barge_in_since <= 0:
+      self._aec_barge_in_since = now
+      if self._aec_barge_in_hold_s > 0:
+        return False
+    held_s = now - self._aec_barge_in_since
+    if held_s < self._aec_barge_in_hold_s:
+      return False
+
+    logger.info(
+      "Sustained speech during TTS (AEC, %.0fms, rms=%.3f) — cancelling reply",
+      held_s * 1000.0,
+      self._last_mic_rms,
+    )
+    self._barge_in_cooldown_until = now + self._barge_in_cooldown_s
+    self._cancel_reply(keep_barge_in_audio=True)
+    return True
+
   def _tick_barge_in_cancel(self, mic: np.ndarray) -> bool:
     """Cancel playback when sustained user speech is seen on the mic."""
     if not self._barge_in or not self._reply_still_active():
@@ -917,16 +997,6 @@ class Orchestrator:
         self._speech_active = True
         self._respeaker_doa.clear_utterance()
         if (
-          self._trust_aec
-          and self._aec_barge_in
-          and self._tts_playback_active
-          and not self._play_announce_active
-          and self._barge_in_allowed()
-        ):
-          # Optional AEC barge-in when explicitly enabled via respeaker.aec_barge_in.
-          logger.info("Speech during TTS (AEC) — cancelling reply")
-          self._cancel_reply()
-        elif (
           self._await_fresh_speech
           or self._tts_playback_active
           or self._reply_still_active()
@@ -1332,6 +1402,7 @@ class Orchestrator:
       self._play_announce_active = False
       self._reply_in_progress = False
     if text and not aborted:
+      self._drain_playback()
       self.conversation.add_assistant(text)
       self.bus.emit("assistant_reply", text=text)
       logger.info("Assistant: %s", text)
@@ -1526,6 +1597,7 @@ class Orchestrator:
 
   def _finish_spoken_turn(self, spoken: str, *, user_text: str, tag: str = "") -> None:
     if spoken:
+      self._drain_playback()
       self.conversation.add_assistant(spoken)
       self.bus.emit("assistant_reply", text=spoken)
     if user_text:
@@ -1919,6 +1991,8 @@ class Orchestrator:
       ):
         self._resume_reply_after_noise_probe()
 
+    if self._tick_aec_barge_in(mic):
+      return
     if self._tick_barge_in_cancel(mic):
       return
 

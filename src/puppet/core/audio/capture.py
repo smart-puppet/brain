@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import threading
@@ -173,6 +174,193 @@ class AudioCapture:
     self._pa.terminate()
 
 
+class _PaSampleSpec(ctypes.Structure):
+  _fields_ = [
+    ("format", ctypes.c_int),
+    ("rate", ctypes.c_uint32),
+    ("channels", ctypes.c_uint8),
+  ]
+
+
+class _PaBufferAttr(ctypes.Structure):
+  _fields_ = [
+    ("maxlength", ctypes.c_uint32),
+    ("tlength", ctypes.c_uint32),
+    ("prebuf", ctypes.c_uint32),
+    ("minreq", ctypes.c_uint32),
+    ("fragsize", ctypes.c_uint32),
+  ]
+
+
+_PA_SAMPLE_S16LE = 3
+_PA_STREAM_PLAYBACK = 1
+_PA_UINT32_MAX = 0xFFFFFFFF
+
+
+class _PulseSimpleStream:
+  """Native libpulse-simple playback stream.
+
+  Bypasses PortAudio -> alsa-plugins-pulse, whose snd_pcm_recover(-EPIPE) loop
+  silently drops PCM chunks and recreates Pulse sink-inputs when the sink's
+  ALSA period exceeds PortAudio's buffer period.
+  """
+
+  def __init__(
+    self,
+    *,
+    rate: int,
+    channels: int,
+    target_latency_ms: int = 40,
+    app_name: str = "puppet-brain",
+    stream_name: str = "tts",
+  ) -> None:
+    lib = ctypes.CDLL("libpulse-simple.so.0")
+    lib.pa_simple_new.restype = ctypes.c_void_p
+    lib.pa_simple_new.argtypes = [
+      ctypes.c_char_p,
+      ctypes.c_char_p,
+      ctypes.c_int,
+      ctypes.c_char_p,
+      ctypes.c_char_p,
+      ctypes.POINTER(_PaSampleSpec),
+      ctypes.c_void_p,
+      ctypes.POINTER(_PaBufferAttr),
+      ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.pa_simple_write.restype = ctypes.c_int
+    lib.pa_simple_write.argtypes = [
+      ctypes.c_void_p,
+      ctypes.c_void_p,
+      ctypes.c_size_t,
+      ctypes.POINTER(ctypes.c_int),
+    ]
+    lib.pa_simple_drain.restype = ctypes.c_int
+    lib.pa_simple_drain.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.pa_simple_flush.restype = ctypes.c_int
+    lib.pa_simple_flush.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.pa_simple_get_latency.restype = ctypes.c_uint64
+    lib.pa_simple_get_latency.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+    lib.pa_simple_free.restype = None
+    lib.pa_simple_free.argtypes = [ctypes.c_void_p]
+
+    self._pa_strerror = None
+    try:
+      libpulse = ctypes.CDLL("libpulse.so.0")
+      libpulse.pa_strerror.restype = ctypes.c_char_p
+      libpulse.pa_strerror.argtypes = [ctypes.c_int]
+      self._pa_strerror = libpulse.pa_strerror
+    except OSError:
+      pass
+
+    spec = _PaSampleSpec(_PA_SAMPLE_S16LE, int(rate), int(channels))
+    frame_bytes = max(1, int(channels)) * 2
+    tlength = max(frame_bytes * 64, int(rate * frame_bytes * max(10, target_latency_ms) / 1000))
+    attr = _PaBufferAttr(
+      _PA_UINT32_MAX,
+      tlength,
+      _PA_UINT32_MAX,
+      _PA_UINT32_MAX,
+      _PA_UINT32_MAX,
+    )
+    err = ctypes.c_int(0)
+    handle = lib.pa_simple_new(
+      None,
+      app_name.encode("utf-8"),
+      _PA_STREAM_PLAYBACK,
+      None,
+      stream_name.encode("utf-8"),
+      ctypes.byref(spec),
+      None,
+      ctypes.byref(attr),
+      ctypes.byref(err),
+    )
+    if not handle:
+      raise OSError(f"pa_simple_new failed: {self._err_text(err.value)}")
+
+    self._lib = lib
+    self._handle = handle
+    self._io_lock = threading.Lock()
+    self._closed = False
+
+  def _err_text(self, code: int) -> str:
+    if self._pa_strerror is not None:
+      raw = self._pa_strerror(code)
+      if raw:
+        return raw.decode("utf-8", errors="replace")
+    return f"code={code}"
+
+  def write(self, data: bytes, *, exception_on_underflow: bool = False) -> None:
+    del exception_on_underflow
+    if not data:
+      return
+    err = ctypes.c_int(0)
+    with self._io_lock:
+      if self._closed or not self._handle:
+        return
+      rc = self._lib.pa_simple_write(self._handle, data, len(data), ctypes.byref(err))
+    if rc < 0:
+      logger.warning("PulseAudio playback write failed: %s", self._err_text(err.value))
+
+  def flush_audio(self) -> None:
+    err = ctypes.c_int(0)
+    with self._io_lock:
+      if self._closed or not self._handle:
+        return
+      rc = self._lib.pa_simple_flush(self._handle, ctypes.byref(err))
+    if rc < 0:
+      logger.debug("PulseAudio playback flush failed: %s", self._err_text(err.value))
+
+  def drain_audio(self) -> None:
+    err = ctypes.c_int(0)
+    with self._io_lock:
+      if self._closed or not self._handle:
+        return
+      rc = self._lib.pa_simple_drain(self._handle, ctypes.byref(err))
+    if rc < 0:
+      logger.debug("PulseAudio playback drain failed: %s", self._err_text(err.value))
+
+  def get_output_latency(self) -> float:
+    err = ctypes.c_int(0)
+    with self._io_lock:
+      if self._closed or not self._handle:
+        return 0.0
+      usec = int(self._lib.pa_simple_get_latency(self._handle, ctypes.byref(err)))
+    if err.value != 0 or usec < 0:
+      return 0.0
+    return usec / 1_000_000.0
+
+  def stop_stream(self) -> None:
+    self.flush_audio()
+
+  def close(self) -> None:
+    with self._io_lock:
+      if self._closed or not self._handle:
+        return
+      self._closed = True
+      handle = self._handle
+      self._handle = None
+      self._lib.pa_simple_free(handle)
+
+
+def _try_open_pulse_simple(
+  *,
+  rate: int,
+  channels: int,
+  target_latency_ms: int = 40,
+) -> _PulseSimpleStream | None:
+  if os.environ.get("PUPPET_PLAYBACK_BACKEND", "auto").strip().lower() == "portaudio":
+    return None
+  try:
+    return _PulseSimpleStream(
+      rate=rate,
+      channels=channels,
+      target_latency_ms=target_latency_ms,
+    )
+  except (OSError, AttributeError) as exc:
+    logger.debug("libpulse-simple unavailable (%s) — falling back to PortAudio", exc)
+    return None
+
+
 class AudioPlayback:
   def __init__(
     self,
@@ -203,6 +391,32 @@ class AudioPlayback:
     self._stream_anchor_time: float | None = None
     self._stream_anchor_samples = 0
     self._aborted = False
+    self._pa: pyaudio.PyAudio | None = None
+
+    pulse_stream = (
+      _try_open_pulse_simple(
+        rate=self._device_rate,
+        channels=self.channels,
+        target_latency_ms=max(20, int(round(self._frames_per_buffer * 1000.0 / max(1, self._device_rate) * 2))),
+      )
+      if device_index is None
+      else None
+    )
+    if pulse_stream is not None:
+      self._stream = pulse_stream
+      self.device_name = "pulse-simple"
+      self._device_latency_ms = _stream_latency_ms(self._stream, output=True)
+      logger.info(
+        "Speaker opened: %r %s Hz %sch (src %s Hz mono), write=%d frames, device_latency=%.0fms",
+        self.device_name,
+        self._device_rate,
+        self.channels,
+        self.sample_rate,
+        max(1, int(write_chunk_frames)),
+        self._device_latency_ms,
+      )
+      return
+
     _prefer_short_device_buffers()
     self._pa = pyaudio.PyAudio()
     if device_index is None:
@@ -347,12 +561,18 @@ class AudioPlayback:
       self._on_samples_committed()
 
   def drain(self, *, timeout: float | None = None) -> bool:
-    """Flush remaining PCM and wait until the estimated playhead catches up.
+    """Flush remaining PCM and wait until the speaker finishes playing it.
 
-    ``flush`` only pushes bytes into the ALSA buffer; without a drain the
-    process can exit (or ``stop_stream``) while the last word is still queued.
+    ``flush`` only pushes bytes into the audio buffer; without a drain the
+    mic can reopen (or ``stop_stream`` run) while the last word is still queued.
     """
     self.flush()
+    if self._aborted:
+      return False
+    drain_audio = getattr(self._stream, "drain_audio", None)
+    if callable(drain_audio):
+      drain_audio()
+      return not self._aborted
     target = self.samples_written()
     if target <= 0:
       return True
@@ -371,6 +591,9 @@ class AudioPlayback:
       self._aborted = True
       self._write_buffer.clear()
       self._src_sample_carry = 0
+    flush_audio = getattr(self._stream, "flush_audio", None)
+    if callable(flush_audio):
+      flush_audio()
 
   def resume(self) -> None:
     """Allow playback again after :meth:`abort`."""
@@ -386,4 +609,5 @@ class AudioPlayback:
     self.flush()
     self._stream.stop_stream()
     self._stream.close()
-    self._pa.terminate()
+    if getattr(self, "_pa", None) is not None:
+      self._pa.terminate()

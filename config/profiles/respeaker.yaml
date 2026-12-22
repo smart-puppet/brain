@@ -9,7 +9,9 @@ audio:
   output_channels: 2
   respeaker:
     trust_aec: true              # mic is AEC-cleaned → no long echo gates / pause-probe barge-in
-    aec_barge_in: false          # half-duplex during normal replies prevents self-interruption
+    aec_barge_in: true           # sustained-speech barge-in (e.g. interrupt a story) after grace period
+    aec_barge_in_hold_ms: 400    # require 400ms continuous Silero speech (ignores clicks/echo spikes)
+    aec_barge_in_min_rms: 0.015  # require audible voice energy above room murmur
     usb_reset_on_start: always   # auto | always | never
     reset_method: all            # firmware | usb_port | usb_cycle | both | all
     settle_ms: 3000

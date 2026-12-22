@@ -30,7 +30,7 @@ llm:
   repeat_penalty: 1.15
   presence_penalty: 0.25
   frequency_penalty: 0.2
-  max_tokens: 200
+  max_tokens: 320
   warmup: true
   warmup_stream: true
   warmup_max_tokens: 8

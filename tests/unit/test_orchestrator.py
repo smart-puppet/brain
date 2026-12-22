@@ -1005,14 +1005,21 @@ def test_trust_aec_half_duplex_by_default_does_not_self_interrupt() -> None:
   assert orch._reply_in_progress
 
 
-def test_trust_aec_cancels_on_silero_during_tts_when_opted_in() -> None:
+def test_trust_aec_cancels_on_sustained_speech_during_tts() -> None:
   cfg = _base_cfg()
-  cfg["audio"]["respeaker"] = {"trust_aec": True, "aec_barge_in": True}
+  cfg["audio"]["respeaker"] = {
+    "trust_aec": True,
+    "aec_barge_in": True,
+    "aec_barge_in_hold_ms": 60,
+    "aec_barge_in_min_rms": 0.01,
+  }
   cfg["puppet"]["barge_in_grace_ms"] = 0
   cfg["vad"] = {"enabled": True, "gate_stt": True}
-  vad = StartOnceVad()
+  vad = GatedVad()
+  vad._speech = True
+  stt = FakeStt()
   orch = _with_fake_playback(
-    Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=vad)
+    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=vad)
   )
   fake_playback = FakePlayback(busy=True)
   orch._tts_pipeline = fake_playback  # type: ignore[assignment]
@@ -1021,13 +1028,53 @@ def test_trust_aec_cancels_on_silero_during_tts_when_opted_in() -> None:
   orch._tts_playback_active = True
   orch._set_state(PipelineState.SPEAKING)
 
-  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
-  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
+  # Brief single spike or quiet frame must NOT cancel.
+  quiet = np.full(320, 0.002, dtype=np.float32)
+  orch._handle_audio_chunk(quiet, 16000)
+  assert fake_playback.stop_calls == 0
+
+  loud = np.full(320, 0.05, dtype=np.float32)
+  orch._handle_audio_chunk(loud, 16000)
+  assert fake_playback.stop_calls == 0  # hold time not yet met
+
+  time.sleep(0.08)
+  orch._handle_audio_chunk(loud, 16000)
 
   assert fake_playback.stop_calls >= 1
   assert orch.state == PipelineState.LISTENING
   assert not orch._await_fresh_speech
   assert not orch._reply_in_progress
+  assert not orch._in_post_reply_cooldown()
+  assert stt.fed_chunks >= 1
+
+
+def test_trust_aec_barge_in_respects_grace_period() -> None:
+  cfg = _base_cfg()
+  cfg["audio"]["respeaker"] = {
+    "trust_aec": True,
+    "aec_barge_in": True,
+    "aec_barge_in_hold_ms": 0,
+    "aec_barge_in_min_rms": 0.01,
+  }
+  cfg["puppet"]["barge_in_grace_ms"] = 1500
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  vad = GatedVad()
+  vad._speech = True
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=vad)
+  )
+  fake_playback = FakePlayback(busy=True)
+  orch._tts_pipeline = fake_playback  # type: ignore[assignment]
+  orch._worker._phrase_playback = fake_playback
+  orch._reply_in_progress = True
+  orch._tts_playback_active = True
+  orch._playback_started_at = time.monotonic()
+  orch._set_state(PipelineState.SPEAKING)
+
+  loud = np.full(320, 0.08, dtype=np.float32)
+  orch._handle_audio_chunk(loud, 16000)
+  assert fake_playback.stop_calls == 0
+  assert orch.state == PipelineState.SPEAKING
 
 
 def test_vad_restart_during_tail_preserves_draft() -> None:
