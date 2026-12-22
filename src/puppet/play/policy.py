@@ -21,6 +21,9 @@ class PlayConfig:
   sector_block_m: float = 0.7
   person_margin_m: float = 0.2
   floor_block_pct: float = 0.12
+  # Physical footprint for seek — stop this far from furniture (radius + margin).
+  robot_radius_m: float = 0.35
+  seek_clearance_m: float = 1.15
   forward_speed: int = 105
   forward_dur_ms: int = 500
   backward_speed: int = 105
@@ -31,7 +34,7 @@ class PlayConfig:
   search_turn_dur_ms: int = 500
   search_turn_ticks: int = 1
   search_forward_ticks: int = 12
-  search_forward_dur_ms: int = 1500
+  search_forward_dur_ms: int = 900
   lost_ticks_max: int = 2
   found_m: float = 2.0
   seek_giveup_ticks: int = 240
@@ -43,7 +46,12 @@ class PlayConfig:
   turn_ms_per_deg: int = 8
   follow_spin_deg: int = 360
   follow_recover_deg: int = 180
-  seek_face_deg: int = 90
+  seek_scan_deg: int = 180
+  seek_look_deg: int = 100
+  seek_face_deg: int = 45
+  seek_station_m: float = 1.2
+  seek_view_m: float = 2.6
+  seek_open_m: float = 1.4
   doa_deadband_deg: float = 25.0
   # 0 = mechanical (tests). YAML default ~0.35 = livelier wander; speeds stay as set on Eye.
   alive_jitter: float = 0.0
@@ -400,6 +408,127 @@ def _plan_lost(
   )
 
 
+def _seek_clearance_m(cfg: PlayConfig) -> float:
+  """Stop this far from furniture while seeking (body + bumper margin)."""
+  return max(
+    float(cfg.seek_clearance_m),
+    float(cfg.robot_radius_m) + 0.75,
+    float(cfg.obstacle_m),
+  )
+
+
+def _seek_path_blocked(
+  *,
+  closest_m: Optional[float],
+  center_m: Optional[float],
+  floor_ahead_pct: Optional[float],
+  cfg: PlayConfig,
+) -> bool:
+  clear = _seek_clearance_m(cfg)
+  if closest_m is not None and closest_m < clear:
+    return True
+  if center_m is not None and center_m < clear * 0.9:
+    return True
+  if floor_ahead_pct is not None and floor_ahead_pct < max(cfg.floor_block_pct, 0.18):
+    return True
+  return False
+
+
+def _furniture_closes_view(
+  sectors: dict[str, Any],
+  *,
+  closest_m: Optional[float],
+  floor_ahead_pct: Optional[float],
+  cfg: PlayConfig,
+) -> bool:
+  """True when furniture pinches the view — no need to drive deeper."""
+  clear = _seek_clearance_m(cfg)
+  center = _finite_m(sectors.get("center"))
+  left = _finite_m(sectors.get("left"))
+  right = _finite_m(sectors.get("right"))
+  if floor_ahead_pct is not None and floor_ahead_pct < 0.20:
+    # Floor dying only counts when something is also mid-range (furniture pinch).
+    if closest_m is not None and closest_m < float(cfg.seek_view_m):
+      return True
+  if closest_m is not None and clear <= closest_m < cfg.seek_view_m * 0.85:
+    if left is not None and right is not None and left < clear + 0.25 and right < clear + 0.25:
+      return True
+  if center is not None and center < cfg.seek_view_m:
+    side_lim = clear + 0.35
+    left_tight = left is not None and left < side_lim
+    right_tight = right is not None and right < side_lim
+    if left_tight and right_tight:
+      return True
+  return False
+
+
+def _sector_is_opening(dist_m: Optional[float], cfg: PlayConfig) -> bool:
+  if dist_m is None:
+    return True
+  return dist_m >= max(cfg.seek_open_m, _seek_clearance_m(cfg) + 0.15)
+
+
+def _pick_seek_opening(
+  mem: PlayMemory,
+  sectors: dict[str, Any],
+  cfg: PlayConfig,
+) -> tuple[str, int, bool]:
+  """Prefer left/right room openings alternately; small face turns, not 90° spins."""
+  left_m = _finite_m(sectors.get("left"))
+  right_m = _finite_m(sectors.get("right"))
+  center_m = _finite_m(sectors.get("center"))
+  left_open = _sector_is_opening(left_m, cfg)
+  right_open = _sector_is_opening(right_m, cfg)
+  center_open = _sector_is_opening(center_m, cfg)
+
+  prefer_other = mem.last_roll_dir in ("turn_left", "turn_right")
+  if left_open and right_open:
+    if prefer_other:
+      direction = "turn_right" if mem.last_roll_dir == "turn_left" else "turn_left"
+    else:
+      direction = "turn_left" if (left_m or 0) >= (right_m or 0) else "turn_right"
+  elif left_open:
+    direction = "turn_left"
+  elif right_open:
+    direction = "turn_right"
+  elif center_open:
+    # Corridor ahead — roll with almost no face turn.
+    return mem.search_dir if mem.search_dir in ("turn_left", "turn_right") else "turn_left", 80, True
+  else:
+    direction = _seek_next_dir(mem, sectors, cfg)
+
+  face_deg = max(0, int(cfg.seek_face_deg))
+  if face_deg <= 0:
+    return direction, 80, True
+  return direction, _spin_target_ms(cfg, face_deg), False
+
+
+def _seek_roll_enough(mem: PlayMemory, cfg: PlayConfig) -> bool:
+  """Stop shallow: camera already sees far, no need to drive deep into an opening."""
+  pulses = max(0, int(mem.wander_i))
+  if pulses <= 0:
+    return False
+  approx_m = pulses * (max(200, int(cfg.search_forward_dur_ms)) / 1000.0) * max(0.15, float(cfg.forward_m_per_s))
+  return approx_m >= max(0.6, float(cfg.seek_station_m))
+
+
+def _begin_seek_station_look(mem: PlayMemory, cfg: PlayConfig, sectors: dict[str, Any]) -> None:
+  if cfg.seek_map and mem.explore is not None:
+    mem.explore.mark_station(radius_m=max(1.2, float(cfg.seek_station_m)))
+  direction, face_ms, skip = _pick_seek_opening(mem, sectors, cfg)
+  # After a short roll, look toward the other opening / room side.
+  if mem.last_roll_dir in ("turn_left", "turn_right"):
+    direction = "turn_right" if mem.last_roll_dir == "turn_left" else "turn_left"
+  mem.search_dir = direction
+  mem.last_roll_dir = direction
+  look_ms = _spin_target_ms(cfg, max(45, int(cfg.seek_look_deg)))
+  mem.face_target_ms = max(face_ms, look_ms)
+  mem.search_phase = "face" if skip else "look"
+  mem.spun_ms = 0
+  mem.wander_i = 0
+  mem.had_scan = True
+
+
 def _seek_next_dir(mem: PlayMemory, sectors: dict[str, Any], cfg: PlayConfig) -> str:
   """After a station look, roll toward the freer side — prefer not retracing."""
   left_m = _finite_m(sectors.get("left")) or 0.0
@@ -455,19 +584,20 @@ def _pick_seek_heading(
   *,
   blocked: bool = False,
 ) -> tuple[str, int, bool]:
+  # Prefer side openings / room sides first; map frontiers only as a tie-break.
+  opening = _pick_seek_opening(mem, sectors, cfg)
   bearing = None
   if cfg.seek_map and mem.explore is not None:
     bearing = mem.explore.frontier_bearing_deg()
     if bearing is not None and blocked and abs(bearing) <= 40.0:
       bearing = None
-  if bearing is not None:
+  left_open = _sector_is_opening(_finite_m(sectors.get("left")), cfg)
+  right_open = _sector_is_opening(_finite_m(sectors.get("right")), cfg)
+  if bearing is not None and not (left_open or right_open):
     direction = "turn_left" if bearing > 0 else "turn_right"
-    face_ms = max(80, int(min(180.0, abs(bearing)) * max(1, int(cfg.turn_ms_per_deg))))
-    return direction, face_ms, abs(bearing) <= 50.0
-  direction = _seek_next_dir(mem, sectors, cfg)
-  if int(cfg.seek_face_deg) <= 0:
-    return direction, 80, True
-  return direction, _spin_target_ms(cfg, int(cfg.seek_face_deg)), False
+    face_ms = max(80, int(min(120.0, abs(bearing)) * max(1, int(cfg.turn_ms_per_deg))))
+    return direction, face_ms, abs(bearing) <= 35.0
+  return opening
 
 
 def _seek_boxed_in(
@@ -475,10 +605,12 @@ def _seek_boxed_in(
   closest_m: Optional[float],
   floor_ahead_pct: Optional[float],
   blocked: bool,
+  cfg: PlayConfig,
 ) -> bool:
   if blocked:
     return True
-  if closest_m is not None and closest_m < 0.9:
+  clear = _seek_clearance_m(cfg)
+  if closest_m is not None and closest_m < clear:
     return True
   if floor_ahead_pct is not None and floor_ahead_pct < 0.22:
     return True
@@ -489,11 +621,12 @@ def _seek_dead_end(
   sectors: dict[str, Any],
   *,
   boxed: bool,
+  cfg: PlayConfig,
 ) -> bool:
   """True when closed ahead and neither side is an opening worth checking."""
   if not boxed:
     return False
-  open_m = 1.1
+  open_m = max(1.1, float(cfg.seek_open_m) * 0.85)
   left = _finite_m(sectors.get("left"))
   right = _finite_m(sectors.get("right"))
   left_open = left is None or left >= open_m
@@ -533,10 +666,10 @@ def plan_seek(
 ) -> DriveNudge:
   """Look around the room until a person is seen, then follow until close (found).
 
-  Lost: one 360° look, face the next heading, and cruise straight until boxed
-  in. A closed-ahead corner is a dead end — mark it and leave (U-turn if both
-  sides are tight). If YOLO captures a person, chase with the same recover /
-  approach as follow until ``follow_stop_m``. Do not chase last-voice DoA.
+  Lost: half-turn look, then visit openings / room sides shallowly (camera sees far).
+  Stop early when furniture pinches the view; prefer corners via the occupancy map.
+  Keep clearance for the robot body. If YOLO captures a person, chase like follow
+  until ``follow_stop_m``. Do not chase last-voice DoA.
   Give up after ``seek_giveup_s`` or ``seek_giveup_ticks``.
   """
   if cfg.seek_map:
@@ -584,22 +717,33 @@ def _plan_seek_lost(
   closest_m = _finite_m(scene.get("closest_m"))
   center_m = _finite_m(sectors.get("center"))
   floor_ahead_pct = _floor_pct(scene)
-  blocked = _blocked_ahead_of_person(
-    person_m=None,
+  blocked = _seek_path_blocked(
     closest_m=closest_m,
     center_m=center_m,
-    cfg=cfg,
     floor_ahead_pct=floor_ahead_pct,
+    cfg=cfg,
+  )
+  view_closed = _furniture_closes_view(
+    sectors,
+    closest_m=closest_m,
+    floor_ahead_pct=floor_ahead_pct,
+    cfg=cfg,
   )
   boxed = _seek_boxed_in(
-    closest_m=closest_m, floor_ahead_pct=floor_ahead_pct, blocked=blocked
+    closest_m=closest_m,
+    floor_ahead_pct=floor_ahead_pct,
+    blocked=blocked,
+    cfg=cfg,
   )
-  dead_end = _seek_dead_end(sectors, boxed=boxed)
-  # Only abort a cruise into a closed corner — finish the opening look first.
+  dead_end = _seek_dead_end(sectors, boxed=boxed, cfg=cfg)
+  # Abort cruise into a closed corner / pinched view — finish the opening look first.
   if boxed and mem.search_phase == "roll":
     mem.search_phase = "escape"
     mem.wander_i = 0
     mem.spun_ms = 0
+  elif view_closed and mem.search_phase == "roll" and mem.wander_i >= 1:
+    _begin_seek_station_look(mem, cfg, sectors)
+
   if mem.search_phase == "escape":
     if mem.wander_i == 0:
       if cfg.seek_map and mem.explore is not None:
@@ -617,13 +761,11 @@ def _plan_seek_lost(
         ),
       )
     if not boxed:
-      mem.search_phase = "roll"
-      mem.wander_i = 0
-      mem.spun_ms = 0
+      _begin_seek_station_look(mem, cfg, sectors)
     else:
       mem.search_dir = _freer_turn(sectors, mem, jitter=cfg.alive_jitter)
       mem.last_roll_dir = mem.search_dir
-      mem.face_target_ms = _spin_target_ms(cfg, 180 if dead_end else 90)
+      mem.face_target_ms = _spin_target_ms(cfg, 120 if dead_end else 70)
       mem.search_phase = "face"
       mem.had_scan = True
       mem.spun_ms = 0
@@ -631,8 +773,10 @@ def _plan_seek_lost(
 
   _begin_seek_search(mem)
   recover_ms = _spin_target_ms(cfg, cfg.follow_recover_deg)
-  scan_ms = _spin_target_ms(cfg, cfg.follow_spin_deg)
+  scan_deg = int(cfg.seek_scan_deg) if int(cfg.seek_scan_deg) > 0 else int(cfg.follow_spin_deg)
+  scan_ms = _spin_target_ms(cfg, scan_deg)
   face_ms = mem.face_target_ms if mem.face_target_ms > 0 else _spin_target_ms(cfg, max(0, int(cfg.seek_face_deg)))
+  look_ms = mem.face_target_ms if mem.face_target_ms > 0 else _spin_target_ms(cfg, max(45, int(cfg.seek_look_deg)))
 
   if mem.search_phase == "recover" and mem.spun_ms >= recover_ms:
     mem.search_phase = "roll"
@@ -653,6 +797,14 @@ def _plan_seek_lost(
       mem.wander_i = 0
     else:
       mem.search_phase = "face"
+  if mem.search_phase == "look" and mem.spun_ms >= look_ms:
+    direction, face_ms, skip_face = _pick_seek_heading(mem, sectors, cfg, blocked=blocked)
+    mem.search_dir = direction
+    mem.last_roll_dir = direction
+    mem.face_target_ms = face_ms
+    mem.spun_ms = 0
+    mem.wander_i = 0
+    mem.search_phase = "roll" if skip_face else "face"
   if mem.search_phase == "face" and mem.spun_ms >= (mem.face_target_ms or face_ms):
     mem.search_phase = "roll"
     mem.wander_i = 0
@@ -674,6 +826,16 @@ def _plan_seek_lost(
           reason="search",
         ),
       )
+    # Shallow explore: stop when the camera already sees deep, or furniture pinches the view.
+    far_enough = closest_m is not None and closest_m >= float(cfg.seek_view_m)
+    shallow_stop = (mem.wander_i >= 1 and (view_closed or far_enough)) or _seek_roll_enough(mem, cfg)
+    if shallow_stop:
+      _begin_seek_station_look(mem, cfg, sectors)
+      return _commit_seek(
+        mem,
+        cfg,
+        _seek_spin_nudge(mem, cfg, target_ms=mem.face_target_ms or look_ms, reason="search"),
+      )
     mem.wander_i += 1
     return _commit_seek(
       mem,
@@ -688,6 +850,10 @@ def _plan_seek_lost(
 
   if mem.search_phase == "recover":
     return _commit_seek(mem, cfg, _seek_spin_nudge(mem, cfg, target_ms=recover_ms, reason="recover"))
+  if mem.search_phase == "look":
+    return _commit_seek(
+      mem, cfg, _seek_spin_nudge(mem, cfg, target_ms=look_ms, reason="search")
+    )
   if mem.search_phase == "face":
     return _commit_seek(
       mem, cfg, _seek_spin_nudge(mem, cfg, target_ms=mem.face_target_ms or face_ms, reason="search")

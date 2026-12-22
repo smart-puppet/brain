@@ -280,8 +280,12 @@ class OccupancyMap:
       + np.roll(occ, -1, 1)
     )
     mask &= occ_n < 2
+    # Prefer corners (one occupied neighbor) over deep open frontiers.
+    corner_mask = mask & (occ_n == 1)
     open_mask = mask & (occ_n == 0)
-    if open_mask.any():
+    if corner_mask.any():
+      mask = corner_mask
+    elif open_mask.any():
       mask = open_mask
     if self.seen.any():
       far = mask & (self.seen == 0)
@@ -292,14 +296,16 @@ class OccupancyMap:
     rows, cols = np.nonzero(mask)
     best: Optional[tuple[float, float]] = None
     best_score = -1.0
-    min_d = 1.2
-    max_d = min(5.5, self.size_m * 0.45)
+    min_d = 1.0
+    max_d = min(3.5, self.size_m * 0.35)
     for row, col in zip(rows, cols):
       x, y = self._idx_to_world(int(row), int(col))
       d = math.hypot(x - self.x, y - self.y)
       if d < min_d or d > max_d:
         continue
-      score = d * (4.0 - float(occ_n[row, col]))
+      # Corner cells score higher so we check room corners before deep openings.
+      corner_bonus = 1.6 if int(occ_n[row, col]) == 1 else 1.0
+      score = d * (3.0 - float(occ_n[row, col])) * corner_bonus
       if score > best_score:
         best_score = score
         best = (x, y)

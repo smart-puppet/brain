@@ -430,8 +430,10 @@ def test_seek_station_look_then_faces_and_rolls() -> None:
   mem = PlayMemory()
   cfg = PlayConfig(
     turn_ms_per_deg=10,
-    follow_spin_deg=90,
+    seek_scan_deg=90,
     seek_face_deg=90,
+    seek_view_m=4.0,
+    seek_station_m=3.0,
     search_turn_dur_ms=300,
     search_forward_dur_ms=900,
     search_forward_ticks=1,
@@ -454,8 +456,10 @@ def test_seek_keeps_rolling_after_first_look() -> None:
   mem = PlayMemory()
   cfg = PlayConfig(
     turn_ms_per_deg=10,
-    follow_spin_deg=90,
+    seek_scan_deg=90,
     seek_face_deg=0,
+    seek_view_m=4.0,
+    seek_station_m=3.0,
     search_turn_dur_ms=300,
     search_forward_dur_ms=800,
     search_forward_ticks=8,
@@ -467,26 +471,32 @@ def test_seek_keeps_rolling_after_first_look() -> None:
   assert all(n.cmd == "forward" for n in nudges[3:])
 
 
-def test_seek_second_station_keeps_going_straight() -> None:
+def test_seek_plants_look_after_shallow_opening() -> None:
+  """Camera sees far — after a short roll into open space, look the other side."""
   scene = {
-    "closest_m": 2.0,
-    "sectors": {"left": 2.0, "center": 2.0, "right": 2.0},
+    "closest_m": 3.0,
+    "sectors": {"left": 2.8, "center": 3.0, "right": 1.2},
+    "floor_ahead_pct": 0.4,
     "objects": [],
   }
   mem = PlayMemory()
   cfg = PlayConfig(
     turn_ms_per_deg=10,
-    follow_spin_deg=90,
-    seek_face_deg=90,
+    seek_scan_deg=90,
+    seek_face_deg=0,
+    seek_look_deg=90,
+    seek_view_m=2.5,
+    seek_station_m=2.0,
     search_turn_dur_ms=300,
     search_forward_dur_ms=400,
-    search_forward_ticks=1,
     seek_giveup_ticks=40,
     seek_map=False,
   )
-  cmds = [plan_seek(scene, mem, cfg).cmd for _ in range(10)]
-  assert cmds[6] == "forward"
-  assert all(cmd == "forward" for cmd in cmds[6:])
+  cmds = [plan_seek(scene, mem, cfg).cmd for _ in range(6)]
+  assert cmds[:3] == ["turn_left"] * 3
+  assert cmds[3] == "forward"
+  assert cmds[4] in ("turn_left", "turn_right")
+  assert mem.search_phase in ("look", "face")
 
 
 def test_seek_lost_person_uses_follow_look_then_resumes() -> None:
@@ -495,8 +505,11 @@ def test_seek_lost_person_uses_follow_look_then_resumes() -> None:
     follow_stop_m=1.5,
     turn_ms_per_deg=10,
     follow_recover_deg=90,
+    seek_scan_deg=90,
     follow_spin_deg=90,
     seek_face_deg=90,
+    seek_view_m=4.0,
+    seek_station_m=3.0,
     search_turn_dur_ms=300,
     seek_giveup_ticks=40,
     seek_map=False,
@@ -543,8 +556,10 @@ def test_seek_dead_end_reverses_and_uturns() -> None:
   mem = PlayMemory()
   cfg = PlayConfig(
     turn_ms_per_deg=10,
-    follow_spin_deg=90,
+    seek_scan_deg=90,
     seek_face_deg=0,
+    seek_view_m=4.0,
+    seek_station_m=3.0,
     search_turn_dur_ms=300,
     search_forward_dur_ms=400,
     seek_giveup_ticks=80,
@@ -565,9 +580,17 @@ def test_seek_dead_end_reverses_and_uturns() -> None:
     if nudge.cmd not in ("turn_left", "turn_right"):
       break
     turns.append(nudge.dur_ms)
-  assert sum(turns) >= 1500
+  # Dead-end face is ~120° now (less spinning than a full U-turn).
+  assert sum(turns) >= 1000
+  # After backing out, plant a look toward an opening, then roll again.
   open_again = plan_seek(open_scene, mem, cfg)
-  assert open_again.cmd == "forward"
+  assert open_again.cmd in ("turn_left", "turn_right", "forward")
+  if open_again.cmd != "forward":
+    for _ in range(8):
+      open_again = plan_seek(open_scene, mem, cfg)
+      if open_again.cmd == "forward":
+        break
+    assert open_again.cmd == "forward"
 
 
 def test_seek_turns_instead_of_rolling_into_furniture() -> None:
@@ -584,8 +607,10 @@ def test_seek_turns_instead_of_rolling_into_furniture() -> None:
   mem = PlayMemory()
   cfg = PlayConfig(
     turn_ms_per_deg=10,
-    follow_spin_deg=90,
+    seek_scan_deg=90,
     seek_face_deg=90,
+    seek_view_m=4.0,
+    seek_station_m=3.0,
     search_turn_dur_ms=300,
     search_forward_dur_ms=400,
     search_forward_ticks=2,

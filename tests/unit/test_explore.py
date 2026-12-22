@@ -96,7 +96,10 @@ def test_seek_backs_out_of_a_corner() -> None:
     seek_giveup_s=0,
     turn_ms_per_deg=10,
     follow_spin_deg=90,
+    seek_scan_deg=90,
     seek_face_deg=0,
+    seek_clearance_m=1.1,
+    robot_radius_m=0.35,
     search_turn_dur_ms=300,
   )
   for _ in range(12):
@@ -138,6 +141,7 @@ def test_seek_faces_mapped_frontier_after_scan() -> None:
     seek_map=True,
     turn_ms_per_deg=10,
     follow_spin_deg=90,
+    seek_scan_deg=90,
     seek_face_deg=90,
     search_turn_dur_ms=300,
     search_forward_ticks=1,
@@ -149,3 +153,56 @@ def test_seek_faces_mapped_frontier_after_scan() -> None:
   assert any(n.cmd == "forward" for n in nudges)
   assert mem.explore is not None
   assert mem.explore.frontier_count() >= 0
+
+
+def test_seek_stops_shallow_when_view_stays_open() -> None:
+  scene = {
+    "closest_m": 3.2,
+    "sectors": {"left": 2.8, "center": 3.2, "right": 1.0},
+    "floor_ahead_pct": 0.45,
+    "objects": [],
+  }
+  mem = PlayMemory()
+  cfg = PlayConfig(
+    seek_map=True,
+    turn_ms_per_deg=10,
+    seek_scan_deg=90,
+    seek_face_deg=0,
+    seek_look_deg=90,
+    seek_view_m=2.5,
+    seek_station_m=2.0,
+    search_turn_dur_ms=300,
+    search_forward_dur_ms=500,
+    forward_m_per_s=0.4,
+    seek_giveup_ticks=80,
+    seek_giveup_s=0,
+  )
+  for _ in range(20):
+    nudge = plan_seek(scene, mem, cfg)
+    if nudge.cmd == "forward":
+      break
+  else:
+    raise AssertionError("never rolled")
+  second = plan_seek(scene, mem, cfg)
+  # After one pulse with a far-open view, plant a look instead of driving deeper.
+  assert second.cmd in ("turn_left", "turn_right")
+  assert mem.search_phase in ("look", "face")
+
+
+def test_seek_uses_body_clearance_before_furniture() -> None:
+  scene = {
+    "closest_m": 1.0,
+    "sectors": {"left": 1.2, "center": 1.0, "right": 1.2},
+    "floor_ahead_pct": 0.3,
+    "objects": [],
+  }
+  mem = PlayMemory(search_phase="roll", had_scan=True, wander_i=2)
+  cfg = PlayConfig(
+    seek_map=True,
+    seek_clearance_m=1.15,
+    robot_radius_m=0.35,
+    seek_giveup_ticks=40,
+    seek_giveup_s=0,
+  )
+  nudge = plan_seek(scene, mem, cfg)
+  assert nudge.cmd == "backward"

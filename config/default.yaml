@@ -63,16 +63,23 @@ play:
     search_turn_dur_ms: 500   # spin/face pulse (follow look-around and first seek look)
     search_turn_ticks: 1      # unused; seek does a full-turn look, not a glance count
     search_forward_ticks: 12  # unused while cruising; kept for config compatibility
-    search_forward_dur_ms: 1500  # length of each straight seek pulse
+    search_forward_dur_ms: 900   # short seek pulse — camera sees far, don't drive deep
     lost_ticks: 2             # YOLO flicker wait after a tracked person vanishes
     turn_ms_per_deg: 8        # chassis calibration (same as DoA face-speaker)
-    follow_spin_deg: 360      # look-around at follow start / first seek look
+    follow_spin_deg: 360      # look-around at follow start
     follow_recover_deg: 180   # turn toward the side the person left the frame
-    seek_face_deg: 90         # only used if the next hide is well off-heading
+    seek_scan_deg: 180        # first seek look (half turn, not a full spin)
+    seek_look_deg: 100        # after a short roll, look toward the other side / opening
+    seek_face_deg: 45         # face the next opening without over-turning
+    seek_station_m: 1.2       # max cruise into an opening before planting a look
+    seek_view_m: 2.6          # if still this clear ahead, camera already saw deep — stop
+    seek_open_m: 1.4          # sector counts as an opening worth visiting
+    robot_radius_m: 0.35      # chassis footprint for seek clearance
+    seek_clearance_m: 1.15    # stop this far from furniture while seeking
     found_m: 2.0              # unused for found; seek now stops at stop_m like follow
     seek_giveup_ticks: 240    # hard cap on lost captures
     seek_giveup_s: 180        # give up after this many seconds of searching
-    seek_map: true            # stamp a local occupancy map (frontiers used for the first heading)
+    seek_map: true            # stamp a local occupancy map (prefer room corners / openings)
     forward_m_per_s: 0.30     # dead-reckon pose while seeking (carpet guess)
     map_res_m: 0.1
     map_size_m: 12.0
