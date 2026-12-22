@@ -1287,3 +1287,33 @@ def test_looking_bridge_blocks_hallucinated_objects_without_fresh_scene() -> Non
   assert orch._allow_tts_phrase("Je regarde tout autour de moi.") is True
   assert orch._allow_tts_phrase("Il y a une jolie plante et une chaise.") is False
 
+
+def test_main_sigusr1_returns_restart_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
+  import os
+  import signal
+  from puppet import main as puppet_main
+
+  closed: list[bool] = []
+
+  class FakeOrch:
+    def __init__(self, cfg: dict) -> None:
+      del cfg
+
+    def run(self) -> None:
+      os.kill(os.getpid(), signal.SIGUSR1)
+
+    def close(self) -> None:
+      closed.append(True)
+
+  monkeypatch.setattr(puppet_main, "load_config", lambda *a, **kw: {"language": {"active": "fr_1"}})
+  monkeypatch.setattr(puppet_main, "Orchestrator", FakeOrch)
+
+  prev = signal.getsignal(signal.SIGUSR1)
+  try:
+    rc = puppet_main.main([])
+  finally:
+    signal.signal(signal.SIGUSR1, prev)
+
+  assert rc == puppet_main.RESTART_EXIT_CODE
+  assert closed == [True]
+

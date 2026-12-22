@@ -24,6 +24,10 @@ def _configure_logging(config: dict) -> None:
     )
 
 
+RESTART_EXIT_CODE = 75
+_restart_requested = False
+
+
 def _install_shutdown_signals() -> None:
   """Run normal cleanup on SIGTERM (systemd, docker stop, kill) as well as Ctrl+C."""
 
@@ -31,7 +35,16 @@ def _install_shutdown_signals() -> None:
     del signum, frame
     raise KeyboardInterrupt
 
+  def _restart(signum: int, frame: object) -> None:
+    global _restart_requested
+    del signum, frame
+    _restart_requested = True
+    logging.getLogger(__name__).info("Restart requested (SIGUSR1)")
+    raise KeyboardInterrupt
+
   signal.signal(signal.SIGTERM, _interrupt)
+  if hasattr(signal, "SIGUSR1"):
+    signal.signal(signal.SIGUSR1, _restart)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -75,20 +88,26 @@ def main(argv: list[str] | None = None) -> int:
     "Language %s (restart brain to apply a change from Eye)",
     (config.get("language") or {}).get("active"),
   )
+  global _restart_requested
+  _restart_requested = False
   _install_shutdown_signals()
 
-  orchestrator = Orchestrator(config)
+  orchestrator: Orchestrator | None = None
   try:
+    orchestrator = Orchestrator(config)
     if args.once is not None:
       orchestrator.listen_once(duration_s=args.once)
     else:
       orchestrator.run()
+  except KeyboardInterrupt:
+    logging.getLogger(__name__).info("Shutting down")
   except Exception:
     logging.exception("Puppet failed")
     return 1
   finally:
-    orchestrator.close()
-  return 0
+    if orchestrator is not None:
+      orchestrator.close()
+  return RESTART_EXIT_CODE if _restart_requested else 0
 
 
 if __name__ == "__main__":

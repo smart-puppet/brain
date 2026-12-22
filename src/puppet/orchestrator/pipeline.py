@@ -2174,6 +2174,9 @@ class Orchestrator:
       self.close()
 
   def close(self) -> None:
+    if getattr(self, "_closed", False):
+      return
+    self._closed = True
     self._worker.stop()
     self._tts_pipeline.stop()
     with self._stt_lock:
