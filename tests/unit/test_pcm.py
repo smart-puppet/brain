@@ -1,6 +1,11 @@
 import numpy as np
 
-from puppet.core.audio.pcm import int16_mono_to_device, prepend_lead_in_silence, resample_linear
+from puppet.core.audio.pcm import (
+  condition_tts_chunk,
+  int16_mono_to_device,
+  prepend_lead_in_silence,
+  resample_linear,
+)
 from puppet.core.audio.buffer import RingBuffer
 
 
@@ -41,3 +46,13 @@ def test_int16_mono_to_respeaker_stereo_16k() -> None:
   assert down.size % 2 == 0
   assert down.size < same_rate.size
   assert down[0] == down[1]
+
+
+def test_condition_tts_chunk_applies_headroom_and_edge_fades() -> None:
+  raw = np.ones(1000, dtype=np.float32)
+  out = condition_tts_chunk(raw, 22050, headroom=0.82, fade_ms=6.0)
+  assert out.size == raw.size
+  assert float(np.max(np.abs(out))) <= 0.821
+  assert abs(float(out[0])) < 1e-6
+  assert abs(float(out[-1])) < 1e-6
+  assert abs(float(out[500]) - 0.82) < 1e-4

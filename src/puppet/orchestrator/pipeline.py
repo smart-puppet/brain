@@ -14,7 +14,7 @@ from puppet.core.audio.capture import (
   AudioPlayback,
 )
 from puppet.core.audio.buffer import RingBuffer
-from puppet.core.audio.pcm import prepend_lead_in_silence, rms_energy
+from puppet.core.audio.pcm import condition_tts_chunk, prepend_lead_in_silence, rms_energy
 from puppet.core.audio.vad import VoiceActivityDetector, create_vad
 from puppet.core.audio.respeaker import RespeakerDoaMonitor, maybe_reset_respeaker_on_start
 from puppet.core.audio.alsa_latency import configure_low_latency_alsa_output
@@ -2003,7 +2003,8 @@ class Orchestrator:
       self._latency.mark_speaker(lead_in_ms=lead_in_ms, output_latency_ms=output_ms)
       self._trace.tts_playing(phrase)
       self._tts_logged_current = True
-    pcm = np.clip(samples * 32767.0, -32768, 32767).astype(np.int16).tobytes()
+    conditioned = condition_tts_chunk(samples, self.tts.sample_rate())
+    pcm = np.clip(conditioned * 32767.0, -32768, 32767).astype(np.int16).tobytes()
     self._playback.play_int16(pcm)
     self._mouth.pump_timeline(self._playback)
     self._mouth_reply_samples += int(samples.size)
