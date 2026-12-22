@@ -181,6 +181,7 @@ class Orchestrator:
     self._barge_in_clean_rms = float(puppet_cfg.get("barge_in_clean_rms", 0.022))
     self._mic_speech_rms = float(audio_cfg.get("speech_rms_threshold", puppet_cfg.get("barge_in_clean_rms", 0.015)))
     self._last_mic_rms = 0.0
+    self._utterance_peak_rms = 0.0
     self._barge_clean_since = 0.0
     self._echo_quiet_s = int(puppet_cfg.get("echo_quiet_ms", 2000)) / 1000.0
     self._post_reply_echo_s = int(
@@ -812,6 +813,7 @@ class Orchestrator:
       self._capture = AudioCapture(
         sample_rate=self._stt_rate,
         channels=int(audio_cfg.get("channels", 1)),
+        input_channel=audio_cfg.get("input_channel"),
         chunk_ms=int(audio_cfg.get("chunk_ms", 20)),
         device_index=audio_cfg.get("input_device"),
       )
@@ -867,7 +869,9 @@ class Orchestrator:
       return
     pre = self._stt_pre_roll.read_latest(self._stt_pre_roll.filled)
     self._stt_pre_roll.clear()
-    self._stt_feed(pre, self._stt_rate)
+    segment = self._stt_feed(pre, self._stt_rate)
+    if segment:
+      self._on_transcript(segment)
 
   def _process_mic_chunk(self, mic: np.ndarray, sample_rate: int) -> TranscriptSegment | None:
     return self._stt_feed(mic, sample_rate)
@@ -1039,8 +1043,10 @@ class Orchestrator:
   def _handle_vad_events(self, mic: np.ndarray) -> bool:
     events = self._vad.feed(mic)
     for event in events:
+      logger.debug("VAD speech %s (prob=%.2f)", event.kind, self._vad.last_prob)
       if event.kind == "start":
         self._speech_active = True
+        self._utterance_peak_rms = max(self._utterance_peak_rms, self._last_mic_rms)
         self._respeaker_doa.clear_utterance()
         if (
           self._await_fresh_speech
@@ -1225,14 +1231,21 @@ class Orchestrator:
       # Stream is already finalized; start LLM immediately without extra stt_gap_s wait.
       self._start_generation()
     else:
+      if (
+        self.state == PipelineState.LISTENING
+        and not self.conversation.draft_user.strip()
+        and self._utterance_peak_rms > 0.0
+      ):
+        logger.debug("VAD utterance yielded empty STT (peak_rms=%.4f)", self._utterance_peak_rms)
       self._tick_gap()
+    self._utterance_peak_rms = 0.0
 
   def _tick_gap(self) -> None:
     if self.state != PipelineState.LISTENING:
       return
     if self._await_fresh_speech or self._echo_suppresses_stt_draft() or self._in_post_reply_cooldown():
       return
-    if self._stt_tail_blocking():
+    if self._stt_tail_until > 0:
       return
     if self._generation_active():
       return
@@ -1244,7 +1257,11 @@ class Orchestrator:
       return
     if self._user_speaking():
       logger.info("STT quiet while VAD still open — starting reply")
-    self._start_generation()
+    final = self._stt_finalize()
+    if final and final.text:
+      self._on_stt_partial(final.text)
+    if self._can_start_generation():
+      self._start_generation()
 
   def _suspend_stt_for_llm(self) -> None:
     # Barge-in uses Silero + a paused STT probe; keep weights loaded.
@@ -1454,9 +1471,9 @@ class Orchestrator:
       self.bus.emit("assistant_reply", text=text)
       logger.info("Assistant: %s", text)
     self._stop_tts_playback()
-    self._set_state(PipelineState.LISTENING)
     self._end_stt_turn()
     self._enter_post_reply_listen()
+    self._set_state(PipelineState.LISTENING)
 
   def _speak_if_llm_silent(
     self,
@@ -1654,12 +1671,12 @@ class Orchestrator:
     if user_text and spoken:
       self._memory_unsaved_turns += 1
       self._last_turn_finished_at = time.monotonic()
-    self._set_state(PipelineState.LISTENING)
     self._reply_in_progress = False
     self._current_reply_text = ""
     self._stop_tts_playback()
     self._end_stt_turn()
     self._enter_post_reply_listen()
+    self._set_state(PipelineState.LISTENING)
     self.bus.emit("generation_done", epoch=self._worker.epoch)
 
   def _log_turn_summary(self) -> None:
@@ -2033,6 +2050,8 @@ class Orchestrator:
 
   def _handle_audio_chunk(self, mic: np.ndarray, sample_rate: int) -> None:
     self._last_mic_rms = rms_energy(mic)
+    if self._speech_active and self._last_mic_rms > self._utterance_peak_rms:
+      self._utterance_peak_rms = self._last_mic_rms
     self._handle_vad_events(mic)
     self._respeaker_doa.poll(speech_active=self._user_speaking_now())
     self._unlock_fresh_speech()
@@ -2077,8 +2096,8 @@ class Orchestrator:
     ):
       self._stt_pre_roll.write(mic)
 
-    self._tick_gap()
     self._tick_stt_tail()
+    self._tick_gap()
     self._tick_idle_memory()
 
   def _tick_idle_memory(self) -> None:

@@ -1131,6 +1131,28 @@ def test_vad_restart_during_tail_preserves_draft() -> None:
   assert orch._stt_tail_until == 0.0
 
 
+def test_flush_stt_pre_roll_forwards_transcript_segment() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+
+  class PreRollSegmentStt(FakeStt):
+    def feed(self, pcm: np.ndarray, sample_rate: int) -> TranscriptSegment | None:
+      self.fed_chunks += 1
+      del pcm, sample_rate
+      return TranscriptSegment(text="Ja", is_final=True, end_of_utterance=False)
+
+  stt = PreRollSegmentStt()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts())
+  )
+  orch._set_state(PipelineState.LISTENING)
+  orch._stt_pre_roll.write(np.full(640, 0.05, dtype=np.float32))
+
+  orch._flush_stt_pre_roll()
+
+  assert orch.conversation.draft_user == "Ja"
+
+
 def test_stt_tail_finalize_starts_generation_without_gap_wait() -> None:
   cfg = _base_cfg()
   cfg["vad"] = {"enabled": True, "gate_stt": True}
@@ -1159,6 +1181,42 @@ def test_stt_tail_finalize_starts_generation_without_gap_wait() -> None:
   assert stt.finalize_calls >= 1
   assert orch.conversation.messages[-2].content == "Hallo Elmo"
   assert orch.conversation.messages[-1].content == "Hello there."
+
+
+def test_handle_audio_chunk_finalizes_tail_before_gap_steals_turn() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  cfg["puppet"]["stt_gap_ms"] = 140
+  cfg["puppet"]["stt_tail_ms"] = 200
+  gated_vad = GatedVad()
+  gated_vad._speech = False
+
+  class TailWordStt(FakeStt):
+    def __init__(self) -> None:
+      super().__init__()
+      self._emitted = False
+
+    def finalize(self) -> TranscriptSegment | None:
+      self.finalize_calls += 1
+      if not self._emitted:
+        self._emitted = True
+        return TranscriptSegment(text=" du?", is_final=True, end_of_utterance=False)
+      return None
+
+  stt = TailWordStt()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=gated_vad)
+  )
+  orch._set_state(PipelineState.LISTENING)
+  orch.conversation.draft_user = "Wie alt bist"
+  orch._last_stt_at = time.monotonic() - 0.5
+  orch._stt_tail_until = time.monotonic() - 0.01
+
+  orch._handle_audio_chunk(np.zeros(320, dtype=np.float32), 16000)
+  _wait_for_generation(orch)
+
+  assert stt.finalize_calls >= 1
+  assert orch.conversation.messages[-2].content == "Wie alt bist du?"
 
 
 def test_post_reply_cooldown_blocks_immediate_stt_and_preroll() -> None:

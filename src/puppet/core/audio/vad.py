@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+import threading
 from typing import Any, Literal
 
 import numpy as np
@@ -219,19 +220,21 @@ class SileroVad(VoiceActivityDetector):
       speech_pad_ms=speech_pad_ms,
     )
     self._pending = np.zeros(0, dtype=np.float32)
+    self._lock = threading.Lock()
 
   def feed(self, samples: np.ndarray) -> list[VadEvent]:
     if samples.size == 0:
       return []
-    self._pending = np.concatenate((self._pending, samples.astype(np.float32, copy=False)))
-    events: list[VadEvent] = []
-    while self._pending.size >= self._window:
-      window = self._pending[: self._window]
-      self._pending = self._pending[self._window :]
-      event = self._iterator.process(window)
-      if event:
-        events.append(event)
-    return events
+    with self._lock:
+      self._pending = np.concatenate((self._pending, samples.astype(np.float32, copy=False)))
+      events: list[VadEvent] = []
+      while self._pending.size >= self._window:
+        window = self._pending[: self._window]
+        self._pending = self._pending[self._window :]
+        event = self._iterator.process(window)
+        if event:
+          events.append(event)
+      return events
 
   @property
   def is_speech(self) -> bool:
@@ -242,8 +245,9 @@ class SileroVad(VoiceActivityDetector):
     return float(getattr(self._iterator, "_speech_prob", 0.0))
 
   def reset(self) -> None:
-    self._pending = np.zeros(0, dtype=np.float32)
-    self._iterator.reset_states()
+    with self._lock:
+      self._pending = np.zeros(0, dtype=np.float32)
+      self._iterator.reset_states()
 
 
 def create_vad(config: dict[str, Any]) -> VoiceActivityDetector:

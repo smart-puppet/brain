@@ -6,6 +6,15 @@ stt:
   streaming:
     chunk_ms: 320        # 80 / 160 / 320 / 560 / 1120 — 320ms is live-mic; 1120 dropped short turns
     strip_lang_tags: true
+  # Nemotron uses normalize="NA" (no per-utterance mel gain normalization), so
+  # soft-limited speech AGC lifts quieter / further / children's speech into its sweet spot.
+  input_gain:
+    enabled: true
+    target_rms: 0.10
+    min_gain: 1.0
+    max_gain: 4.5
+    noise_floor_rms: 0.006
+    peak_limit: 0.90
   n_threads: 1
   n_batch: 1
   suspend_during_llm: false

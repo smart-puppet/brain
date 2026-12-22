@@ -3,6 +3,11 @@
 # See config/README.md and docs/audio-pipeline.md
 
 audio:
+  # XVF3800 USB UAC2 delivers AEC/beamformed speech on ch0 (Left) while ch1
+  # (Right) is near-silent; opening stereo and selecting ch0 avoids PulseAudio's
+  # -6 dB (L+R)/2 downmix loss.
+  channels: 2
+  input_channel: 0
   # Stereo far-end for XVF3800 AEC. Keep Piper's 22.05 kHz — opening the
   # Pulse stream at 16 kHz native stalls PortAudio writes (ready prompt never
   # finishes, so the mic loop never starts). Pulse resamples 22.05 → 16 kHz.

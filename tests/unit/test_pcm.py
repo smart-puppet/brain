@@ -1,10 +1,12 @@
 import numpy as np
 
 from puppet.core.audio.pcm import (
+  StreamingSpeechGain,
   condition_tts_chunk,
   int16_mono_to_device,
   prepend_lead_in_silence,
   resample_linear,
+  rms_energy,
 )
 from puppet.core.audio.buffer import RingBuffer
 
@@ -56,3 +58,28 @@ def test_condition_tts_chunk_applies_headroom_and_edge_fades() -> None:
   assert abs(float(out[0])) < 1e-6
   assert abs(float(out[-1])) < 1e-6
   assert abs(float(out[500]) - 0.82) < 1e-4
+
+
+def test_streaming_speech_gain_boosts_quiet_speech_and_keeps_silence_calm() -> None:
+  agc = StreamingSpeechGain(target_rms=0.10, max_gain=4.5, noise_floor_rms=0.006)
+  t = np.linspace(0.0, 0.08, 1280, endpoint=False, dtype=np.float32)
+
+  silence = 0.002 * np.sin(2.0 * np.pi * 200.0 * t)
+  out_silence = agc.process(silence)
+  assert abs(agc.gain - 1.0) < 1e-4
+  assert rms_energy(out_silence) < 0.003
+
+  quiet = 0.025 * np.sin(2.0 * np.pi * 300.0 * t)
+  for _ in range(4):
+    out_quiet = agc.process(quiet)
+  assert agc.gain > 3.0
+  assert rms_energy(out_quiet) > 0.075
+  assert float(np.max(np.abs(out_quiet))) <= 0.95
+
+  loud = 0.85 * np.sin(2.0 * np.pi * 300.0 * t)
+  out_loud = agc.process(loud)
+  assert float(np.max(np.abs(out_loud))) <= 1.0
+
+  agc.reset()
+  assert agc.gain == 1.0
+  assert agc.peak_input_rms == 0.0

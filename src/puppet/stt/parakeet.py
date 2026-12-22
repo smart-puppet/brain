@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from puppet.core.audio.pcm import StreamingSpeechGain
 from puppet.core.types import TranscriptSegment
 from puppet.stt.base import SttBackend
 
@@ -54,6 +55,7 @@ class ParakeetStt(SttBackend):
     strip_lang_tags: bool = True,
     n_threads: int = 0,
     n_batch: int = 1,
+    input_gain: StreamingSpeechGain | None = None,
   ) -> None:
     self._model_path = model_path
     self._language = language
@@ -61,6 +63,7 @@ class ParakeetStt(SttBackend):
     self._strip_lang_tags = strip_lang_tags
     self._n_threads = max(0, int(n_threads))
     self._n_batch = max(1, int(n_batch))
+    self._input_gain = input_gain
     self._feed_samples = max(1, int(SAMPLE_RATE * FRAME_MS / 1000))
     self._ctx = None
     self._stream = None
@@ -130,14 +133,15 @@ class ParakeetStt(SttBackend):
   def _feed_block(self, pcm: np.ndarray) -> tuple[str, bool]:
     self._ensure_stream()
     assert self._stream is not None
+    block = self._input_gain.process(pcm) if self._input_gain is not None else pcm
     try:
-      text, eou = self._stream.feed(pcm, SAMPLE_RATE)
+      text, eou = self._stream.feed(block, SAMPLE_RATE)
     except Exception:
       logger.exception("STT feed failed; restarting parakeet stream")
       self.reset()
       self._ensure_stream()
       assert self._stream is not None
-      text, eou = self._stream.feed(pcm, SAMPLE_RATE)
+      text, eou = self._stream.feed(block, SAMPLE_RATE)
     text = self._postprocess_text(text)
     return text, eou
 
@@ -165,7 +169,7 @@ class ParakeetStt(SttBackend):
     return None
 
   def finalize(self) -> TranscriptSegment | None:
-    if self._stream is None:
+    if self._stream is None and self._pending.size == 0:
       return None
 
     tail_text = ""
@@ -174,10 +178,14 @@ class ParakeetStt(SttBackend):
       self._pending = np.zeros(0, dtype=np.float32)
       tail_text = text
 
-    text = self._postprocess_text(self._stream.finalize())
-    self._stream.close()
-    self._stream = None
+    text = ""
+    if self._stream is not None:
+      text = self._postprocess_text(self._stream.finalize())
+      self._stream.close()
+      self._stream = None
     self._pending = np.zeros(0, dtype=np.float32)
+    if self._input_gain is not None:
+      self._input_gain.reset()
 
     combined = f"{tail_text}{text}".strip()
     if not combined:
@@ -186,6 +194,8 @@ class ParakeetStt(SttBackend):
 
   def reset(self) -> None:
     self._pending = np.zeros(0, dtype=np.float32)
+    if self._input_gain is not None:
+      self._input_gain.reset()
     if self._stream is not None:
       self._stream.close()
       self._stream = None
@@ -233,6 +243,17 @@ def create_stt(config: dict[str, Any]) -> SttBackend:
   if isinstance(stream_cfg, bool):
     stream_cfg = {} if stream_cfg else {"chunk_ms": 320}
 
+  gain_cfg = stt_cfg.get("input_gain") or {}
+  input_gain: StreamingSpeechGain | None = None
+  if isinstance(gain_cfg, dict) and gain_cfg.get("enabled", False):
+    input_gain = StreamingSpeechGain(
+      target_rms=float(gain_cfg.get("target_rms", 0.10)),
+      min_gain=float(gain_cfg.get("min_gain", 1.0)),
+      max_gain=float(gain_cfg.get("max_gain", 4.5)),
+      noise_floor_rms=float(gain_cfg.get("noise_floor_rms", 0.006)),
+      peak_limit=float(gain_cfg.get("peak_limit", 0.90)),
+    )
+
   stt = ParakeetStt(
     model_path=stt_cfg["model_path"],
     language=stt_cfg.get("language", "en-US"),
@@ -240,6 +261,7 @@ def create_stt(config: dict[str, Any]) -> SttBackend:
     strip_lang_tags=bool(stream_cfg.get("strip_lang_tags", True)),
     n_threads=int(stt_cfg.get("n_threads", 0)),
     n_batch=int(stt_cfg.get("n_batch", 1)),
+    input_gain=input_gain,
   )
   if stt_cfg.get("warmup", True):
     stt.warmup(duration_ms=int(stt_cfg.get("warmup_ms", 1500)))

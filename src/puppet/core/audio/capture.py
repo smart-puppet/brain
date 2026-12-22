@@ -47,13 +47,18 @@ class InputDeviceInfo:
   supports_16k_int16: bool
 
 
-def _device_supports_16k_int16(pa: pyaudio.PyAudio, device_index: int) -> bool:
-  """Return whether PortAudio can open this input at 16 kHz int16 mono."""
+def _device_supports_16k_int16(
+  pa: pyaudio.PyAudio,
+  device_index: int,
+  *,
+  channels: int = 1,
+) -> bool:
+  """Return whether PortAudio can open this input at 16 kHz int16."""
   try:
     return pa.is_format_supported(
       STT_SAMPLE_RATE,
       input_device=device_index,
-      input_channels=1,
+      input_channels=channels,
       input_format=CAPTURE_FORMAT,
     )
   except (ValueError, OSError):
@@ -86,92 +91,200 @@ def list_input_devices(pa: pyaudio.PyAudio | None = None) -> list[InputDeviceInf
       pa.terminate()
 
 
-def int16_bytes_to_float32(raw: bytes, *, channels: int = 1) -> np.ndarray:
+def int16_bytes_to_float32(
+  raw: bytes,
+  *,
+  channels: int = 1,
+  select_channel: int | None = None,
+) -> np.ndarray:
   """Convert PortAudio int16 PCM to mono float32 in [-1, 1]."""
   samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
   if channels > 1:
-    samples = samples.reshape(-1, channels).mean(axis=1)
+    frames = samples.reshape(-1, channels)
+    if select_channel is not None:
+      samples = frames[:, select_channel]
+    else:
+      samples = frames.mean(axis=1)
   samples /= 32768.0
   return np.clip(samples, -1.0, 1.0)
 
 
 class AudioCapture:
+  _REOPEN_ATTEMPTS = 5
+  _REOPEN_BASE_DELAY_S = 0.25
+
   def __init__(
     self,
     *,
     sample_rate: int = STT_SAMPLE_RATE,
     channels: int = 1,
+    input_channel: int | None = None,
     chunk_ms: int = 20,
     device_index: int | None = None,
   ) -> None:
     if sample_rate != STT_SAMPLE_RATE:
       raise ValueError(f"Audio capture must use {STT_SAMPLE_RATE} Hz for STT, got {sample_rate}")
-    if channels != 1:
-      raise ValueError("Audio capture must be mono (channels=1) for STT")
+    if channels < 1:
+      raise ValueError(f"Audio capture channels must be >= 1, got {channels}")
+    if input_channel is not None and not (0 <= input_channel < channels):
+      raise ValueError(
+        f"input_channel ({input_channel}) must be in [0, {channels - 1}]"
+      )
 
     self.sample_rate = STT_SAMPLE_RATE
-    self.channels = channels
+    self._requested_channels = int(channels)
+    self._requested_input_channel = int(input_channel) if input_channel is not None else None
+    self._requested_device_index = device_index
+    self.channels = self._requested_channels
+    self.input_channel = self._requested_input_channel
     self.chunk_ms = chunk_ms
     self.chunk_samples = max(int(self.sample_rate * chunk_ms / 1000), 1)
+    self._pa: pyaudio.PyAudio | None = None
+    self._stream: pyaudio.Stream | None = None
+    self._closed = False
+    self._open_stream()
 
+  def _open_stream(self) -> None:
     _prefer_short_device_buffers()
-    self._pa = pyaudio.PyAudio()
-    self.device_index = self._resolve_device_index(device_index)
-    device_info = self._pa.get_device_info_by_index(self.device_index)
-    self.device_name = str(device_info.get("name", f"device-{self.device_index}"))
-
-    if not _device_supports_16k_int16(self._pa, self.device_index):
-      self._pa.terminate()
-      raise RuntimeError(
-        f"Input device {self.device_index!r} ({self.device_name}) does not support "
-        f"{self.sample_rate} Hz int16 mono. "
-        f"Run: python scripts/check_mic.py --list-devices "
-        f"and set audio.input_device in config/default.yaml"
-      )
-
+    pa = pyaudio.PyAudio()
     try:
-      self._stream = self._pa.open(
-        format=CAPTURE_FORMAT,
-        channels=self.channels,
-        rate=self.sample_rate,
-        input=True,
-        frames_per_buffer=self.chunk_samples,
-        input_device_index=self.device_index,
-      )
-      self._stream.start_stream()
-    except Exception as exc:
-      self._pa.terminate()
-      raise RuntimeError(
-        f"Failed to open mic {self.device_index!r} ({self.device_name}) "
-        f"at {self.sample_rate} Hz int16 mono"
-      ) from exc
+      device_index = self._resolve_device_index(pa, self._requested_device_index)
+      device_info = pa.get_device_info_by_index(device_index)
+      device_name = str(device_info.get("name", f"device-{device_index}"))
+      channels = self._requested_channels
+      input_channel = self._requested_input_channel
 
+      if channels > 1 and not _device_supports_16k_int16(pa, device_index, channels=channels):
+        logger.warning(
+          "Input device %r (%s) does not support %dch 16 kHz int16 — falling back to mono",
+          device_index,
+          device_name,
+          channels,
+        )
+        channels = 1
+        input_channel = None
+
+      if not _device_supports_16k_int16(pa, device_index, channels=channels):
+        raise RuntimeError(
+          f"Input device {device_index!r} ({device_name}) does not support "
+          f"{self.sample_rate} Hz int16 ({channels}ch). "
+          f"Run: python scripts/check_mic.py --list-devices "
+          f"and set audio.input_device in config/default.yaml"
+        )
+
+      try:
+        stream = pa.open(
+          format=CAPTURE_FORMAT,
+          channels=channels,
+          rate=self.sample_rate,
+          input=True,
+          frames_per_buffer=self.chunk_samples,
+          input_device_index=device_index,
+        )
+        stream.start_stream()
+      except Exception as exc:
+        raise RuntimeError(
+          f"Failed to open mic {device_index!r} ({device_name}) "
+          f"at {self.sample_rate} Hz int16 {channels}ch"
+        ) from exc
+    except Exception:
+      try:
+        pa.terminate()
+      except Exception:
+        pass
+      raise
+
+    self._pa = pa
+    self._stream = stream
+    self.device_index = device_index
+    self.device_name = device_name
+    self.channels = channels
+    self.input_channel = input_channel
     self._device_latency_ms = _stream_latency_ms(self._stream, output=False)
+    ch_desc = (
+      f"{self.channels}ch (using ch{self.input_channel})"
+      if self.channels > 1 and self.input_channel is not None
+      else ("mono" if self.channels == 1 else f"{self.channels}ch mix")
+    )
     logger.info(
-      "Mic opened: %r (index=%s) %s Hz int16 mono, period=%s frames (%s ms), device_latency=%.0fms",
+      "Mic opened: %r (index=%s) %s Hz int16 %s, period=%s frames (%s ms), device_latency=%.0fms",
       self.device_name,
       self.device_index,
       self.sample_rate,
+      ch_desc,
       self.chunk_samples,
-      chunk_ms,
+      self.chunk_ms,
       self._device_latency_ms,
     )
 
-  def _resolve_device_index(self, device_index: int | None) -> int:
+  def _close_stream(self) -> None:
+    stream = self._stream
+    self._stream = None
+    if stream is not None:
+      for fn in (stream.stop_stream, stream.close):
+        try:
+          fn()
+        except OSError:
+          pass
+    pa = self._pa
+    self._pa = None
+    if pa is not None:
+      try:
+        pa.terminate()
+      except Exception:
+        pass
+
+  def _reopen_stream(self, cause: Exception) -> None:
+    logger.warning("Mic capture stream failed (%s) — attempting recovery", cause)
+    self._close_stream()
+    last_exc: Exception = cause
+    for attempt in range(1, self._REOPEN_ATTEMPTS + 1):
+      if self._closed:
+        raise cause
+      time.sleep(self._REOPEN_BASE_DELAY_S * attempt)
+      try:
+        self._open_stream()
+        logger.info("Mic capture stream recovered on attempt %d/%d", attempt, self._REOPEN_ATTEMPTS)
+        return
+      except Exception as exc:
+        last_exc = exc
+        logger.warning(
+          "Mic reopen attempt %d/%d failed: %s",
+          attempt,
+          self._REOPEN_ATTEMPTS,
+          exc,
+        )
+    raise last_exc
+
+  def _resolve_device_index(self, pa: pyaudio.PyAudio, device_index: int | None) -> int:
     if device_index is not None:
       return int(device_index)
-    default = self._pa.get_default_input_device_info()
+    default = pa.get_default_input_device_info()
     return int(default["index"])
 
   def read(self) -> AudioChunk:
-    raw = self._stream.read(self.chunk_samples, exception_on_overflow=False)
-    samples = int16_bytes_to_float32(raw, channels=self.channels)
+    if self._stream is None:
+      raise OSError("Audio capture stream is closed")
+    try:
+      raw = self._stream.read(self.chunk_samples, exception_on_overflow=False)
+    except OSError as exc:
+      if self._closed:
+        raise
+      self._reopen_stream(exc)
+      return AudioChunk(
+        samples=np.zeros(self.chunk_samples, dtype=np.float32),
+        sample_rate=self.sample_rate,
+      )
+    samples = int16_bytes_to_float32(
+      raw,
+      channels=self.channels,
+      select_channel=self.input_channel,
+    )
     return AudioChunk(samples=samples, sample_rate=self.sample_rate)
 
   def close(self) -> None:
-    self._stream.stop_stream()
-    self._stream.close()
-    self._pa.terminate()
+    self._closed = True
+    self._close_stream()
 
 
 class _PaSampleSpec(ctypes.Structure):
