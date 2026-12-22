@@ -38,6 +38,8 @@ mqtt:
   vision_min_interval_s: 1.0
   drive_cmd_topic: robot/drive/cmd
   drive_stop_topic: robot/drive/stop
+  drive_odo_topic: robot/drive/odo
+  drive_status_topic: robot/drive/status
   play_cmd_topic: robot/play/cmd
   play_status_topic: robot/play/status
   play_speeds_topic: robot/play/speeds
@@ -49,21 +51,33 @@ play:
   allow_motion: true          # set false to keep voice intents but never roll
   tick_s: 0.15
   capture_timeout_s: 8
+  odom:
+    period_ms: 50             # MCU KAL stream period during follow/seek (20 Hz)
+    meters_per_count: 0.00028 # Balboa 32U4 wheel encoders (~80mm wheel)
+    wheel_base_m: 0.105
+    gyro_deg_per_s_per_lsb: 0.035  # LSM6DS33 CTRL2_G ±1000 dps
+    gyro_z_sign: 1.0          # flip to -1.0 if left turn produces negative gz
+    gyro_deadband_lsb: 8
   follow:
     stop_m: 1.5               # stay at least this far behind the person
     obstacle_m: 0.8           # hard stop if something else is closer (furniture faces sit ~0.6 m)
     sector_block_m: 0.7
     forward_speed: 105
-    forward_dur_ms: 700
+    forward_dur_ms: 450       # shorter approach pulse for tighter person tracking
     backward_speed: 105
     backward_dur_ms: 500
     turn_speed: 125           # follow / face-voice rotation (Eye slider)
     seek_turn_speed: 125      # hide-and-seek search rotation (Eye slider)
     turn_dur_ms: 280
-    search_turn_dur_ms: 500   # spin/face pulse (follow look-around and first seek look)
+    camera_hfov_deg: 62.0     # Microdia UVC webcam horizontal FOV for proportional turns
+    follow_center_deadband: 0.18
+    follow_turn_gain: 0.85
+    follow_min_turn_ms: 100
+    follow_use_doa: true      # turn toward child's voice when person leaves FOV
+    search_turn_dur_ms: 420   # spin/face pulse (follow look-around and first seek look)
     search_turn_ticks: 1      # unused; seek does a full-turn look, not a glance count
     search_forward_ticks: 12  # unused while cruising; kept for config compatibility
-    search_forward_dur_ms: 900   # short seek pulse — camera sees far, don't drive deep
+    search_forward_dur_ms: 650   # short seek pulse — camera sees far, don't drive deep
     lost_ticks: 2             # YOLO flicker wait after a tracked person vanishes
     turn_ms_per_deg: 8        # chassis calibration (same as DoA face-speaker)
     follow_spin_deg: 360      # look-around at follow start

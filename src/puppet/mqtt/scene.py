@@ -406,6 +406,7 @@ class SceneIngest:
     *,
     view: Optional[str] = None,
     timeout_s: Optional[float] = None,
+    reset_floor: bool = False,
   ) -> dict[str, Any]:
     """Publish robot/nav/capture and wait for a matching robot/nav/scene."""
     if self._client is None:
@@ -415,7 +416,9 @@ class SceneIngest:
       use_view = "traverse"
     timeout = float(timeout_s if timeout_s is not None else self.capture_timeout_s)
     req_id = uuid.uuid4().hex
-    body = {"req_id": req_id, "view": use_view, "timeout_s": timeout}
+    body: dict[str, Any] = {"req_id": req_id, "view": use_view, "timeout_s": timeout}
+    if reset_floor:
+      body["reset_floor"] = True
     self._scene_event.clear()
     with self._lock:
       self._pending_req_id = req_id

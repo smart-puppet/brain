@@ -53,7 +53,12 @@ class PlayConfig:
   seek_view_m: float = 2.6
   seek_open_m: float = 1.4
   doa_deadband_deg: float = 25.0
-  # 0 = mechanical (tests). YAML default ~0.35 = livelier wander; speeds stay as set on Eye.
+  camera_hfov_deg: float = 62.0
+  follow_center_deadband: float = 0.18
+  follow_turn_gain: float = 0.85
+  follow_min_turn_ms: int = 100
+  follow_use_doa: bool = True
+  # 0 = mechanical (tests). YAML default ~0.25 = livelier wander; speeds stay as set on Eye.
   alive_jitter: float = 0.0
   unstick_after: int = 2
   # After this many reverses without escaping, commit to a U-turn toward the freer side.
@@ -297,7 +302,13 @@ def plan_follow(
       and closest_m <= cfg.follow_stop_m
     ):
       return DriveNudge("idle", reason="close")
-    return _plan_lost(scene, mem, cfg, heading_error_deg=heading_error_deg)
+    return _plan_lost(
+      scene,
+      mem,
+      cfg,
+      heading_error_deg=heading_error_deg,
+      use_doa=cfg.follow_use_doa,
+    )
 
   mem.lost_ticks = 0
   mem.wander_i = 0
@@ -305,7 +316,20 @@ def plan_follow(
   mem.search_phase = ""
   mem.spun_ms = 0
   person_m = _finite_m(person.get("dist_m"))
+  raw_cx = person.get("cx")
+  cx: Optional[float] = None
+  if isinstance(raw_cx, (int, float)) and raw_cx == raw_cx:
+    cx = max(-1.0, min(1.0, float(raw_cx)))
+
   bearing = str(person.get("bearing") or "center").lower()
+  if cx is not None:
+    if cx < -cfg.follow_center_deadband:
+      bearing = "left"
+    elif cx > cfg.follow_center_deadband:
+      bearing = "right"
+    else:
+      bearing = "center"
+
   if bearing in ("left", "right"):
     mem.last_person_side = bearing
   elif not mem.last_person_side:
@@ -315,37 +339,49 @@ def plan_follow(
   if person_m is not None and person_m <= cfg.follow_stop_m:
     return DriveNudge("idle", reason="close", person=person)
 
-  if bearing == "left":
+  if bearing in ("left", "right"):
+    if cx is not None:
+      turn_deg = abs(cx) * (cfg.camera_hfov_deg * 0.5) * cfg.follow_turn_gain
+      raw_ms = int(round(turn_deg * max(1, int(cfg.turn_ms_per_deg))))
+      max_ms = max(int(cfg.turn_dur_ms), 360)
+      dur_ms = max(int(cfg.follow_min_turn_ms), min(max_ms, raw_ms))
+    else:
+      dur_ms = _dur(cfg, cfg.turn_dur_ms, mem)
     return DriveNudge(
-      "turn_left",
+      "turn_left" if bearing == "left" else "turn_right",
       speed=cfg.turn_speed,
-      dur_ms=_dur(cfg, cfg.turn_dur_ms, mem),
-      reason="turn_to_person",
-      person=person,
-    )
-  if bearing == "right":
-    return DriveNudge(
-      "turn_right",
-      speed=cfg.turn_speed,
-      dur_ms=_dur(cfg, cfg.turn_dur_ms, mem),
+      dur_ms=dur_ms,
       reason="turn_to_person",
       person=person,
     )
 
-  if cfg.alive_jitter > 0 and _rng(mem).random() < min(0.2, cfg.alive_jitter * 0.55):
-    peek = _freer_turn(sectors, mem, jitter=cfg.alive_jitter)
+  if _blocked_ahead_of_person(
+    person_m=person_m,
+    closest_m=closest_m,
+    center_m=center_m,
+    cfg=cfg,
+    floor_ahead_pct=_floor_pct(scene),
+  ):
+    if _both_sides_tight(sectors, cfg):
+      return DriveNudge("idle", reason="blocked", person=person)
+    avoid_dir = _freer_turn(sectors, mem)
     return DriveNudge(
-      peek,
+      avoid_dir,
       speed=cfg.turn_speed,
-      dur_ms=_dur(cfg, max(120, int(cfg.turn_dur_ms * 0.55)), mem),
-      reason="wiggle",
+      dur_ms=max(140, int(cfg.turn_dur_ms)),
+      reason="avoid",
       person=person,
     )
+
+  fwd_ms = _dur(cfg, cfg.forward_dur_ms, mem)
+  if person_m is not None and person_m < cfg.follow_stop_m + 0.8:
+    frac = max(0.35, min(1.0, (person_m - cfg.follow_stop_m) / 0.8))
+    fwd_ms = max(180, int(round(cfg.forward_dur_ms * frac)))
 
   return DriveNudge(
     "forward",
     speed=cfg.forward_speed,
-    dur_ms=_dur(cfg, cfg.forward_dur_ms, mem),
+    dur_ms=fwd_ms,
     reason="approach",
     person=person,
   )
@@ -355,7 +391,13 @@ def _spin_target_ms(cfg: PlayConfig, deg: int) -> int:
   return max(1, int(deg) * max(1, int(cfg.turn_ms_per_deg)))
 
 
-def _begin_follow_search(mem: PlayMemory, cfg: PlayConfig) -> None:
+def _begin_follow_search(
+  mem: PlayMemory,
+  cfg: PlayConfig,
+  *,
+  heading_error_deg: Optional[float] = None,
+  use_doa: bool = False,
+) -> None:
   if mem.search_phase:
     return
   if mem.had_person and mem.last_person_side in ("left", "right"):
@@ -363,7 +405,13 @@ def _begin_follow_search(mem: PlayMemory, cfg: PlayConfig) -> None:
     mem.search_dir = "turn_left" if mem.last_person_side == "left" else "turn_right"
   else:
     mem.search_phase = "spin"
-    if mem.search_dir not in ("turn_left", "turn_right"):
+    if (
+      use_doa
+      and heading_error_deg is not None
+      and abs(heading_error_deg) >= cfg.doa_deadband_deg
+    ):
+      mem.search_dir = "turn_right" if heading_error_deg > 0 else "turn_left"
+    elif mem.search_dir not in ("turn_left", "turn_right"):
       mem.search_dir = "turn_left"
   mem.spun_ms = 0
   _clear_stuck(mem)
@@ -375,20 +423,21 @@ def _plan_lost(
   cfg: PlayConfig,
   *,
   heading_error_deg: Optional[float],
+  use_doa: bool = False,
 ) -> DriveNudge:
   """No YOLO person: spin in place until someone appears, then give up.
 
-  Start / no last side: one full turn. Person walked off left/right: keep
-  turning that way until they are back or 180°, then the same full-turn look.
-  Do not chase last-voice DoA.
+  Start / no last side: one full turn (biased toward voice DoA in follow mode).
+  Person walked off left/right: keep turning that way until they are back or
+  180°, then the same full-turn look.
   """
-  del scene, heading_error_deg
+  del scene
   exited = mem.last_person_side in ("left", "right")
   if mem.had_person and not exited:
     mem.lost_ticks += 1
     if mem.lost_ticks <= max(0, cfg.lost_ticks_max):
       return DriveNudge("idle", reason="lost")
-  _begin_follow_search(mem, cfg)
+  _begin_follow_search(mem, cfg, heading_error_deg=heading_error_deg, use_doa=use_doa)
   recover_ms = _spin_target_ms(cfg, cfg.follow_recover_deg)
   spin_ms = _spin_target_ms(cfg, cfg.follow_spin_deg)
   if mem.search_phase == "recover" and mem.spun_ms >= recover_ms:
@@ -559,7 +608,11 @@ def _begin_seek_search(mem: PlayMemory) -> None:
 
 def _seek_map(mem: PlayMemory, cfg: PlayConfig) -> OccupancyMap:
   if mem.explore is None:
-    mem.explore = OccupancyMap(res_m=cfg.map_res_m, size_m=cfg.map_size_m)
+    mem.explore = OccupancyMap(
+      res_m=cfg.map_res_m,
+      size_m=cfg.map_size_m,
+      robot_radius_m=cfg.robot_radius_m,
+    )
   return mem.explore
 
 
@@ -584,20 +637,15 @@ def _pick_seek_heading(
   *,
   blocked: bool = False,
 ) -> tuple[str, int, bool]:
-  # Prefer side openings / room sides first; map frontiers only as a tie-break.
-  opening = _pick_seek_opening(mem, sectors, cfg)
-  bearing = None
+  # Prefer collision-free planned frontier path when occupancy map has one;
+  # fall back to local sector openings when no frontier is reachable yet.
   if cfg.seek_map and mem.explore is not None:
     bearing = mem.explore.frontier_bearing_deg()
-    if bearing is not None and blocked and abs(bearing) <= 40.0:
-      bearing = None
-  left_open = _sector_is_opening(_finite_m(sectors.get("left")), cfg)
-  right_open = _sector_is_opening(_finite_m(sectors.get("right")), cfg)
-  if bearing is not None and not (left_open or right_open):
-    direction = "turn_left" if bearing > 0 else "turn_right"
-    face_ms = max(80, int(min(120.0, abs(bearing)) * max(1, int(cfg.turn_ms_per_deg))))
-    return direction, face_ms, abs(bearing) <= 35.0
-  return opening
+    if bearing is not None and not (blocked and abs(bearing) <= 35.0):
+      direction = "turn_left" if bearing > 0 else "turn_right"
+      face_ms = max(80, int(min(135.0, abs(bearing)) * max(1, int(cfg.turn_ms_per_deg))))
+      return direction, face_ms, abs(bearing) <= 22.0
+  return _pick_seek_opening(mem, sectors, cfg)
 
 
 def _seek_boxed_in(
@@ -663,6 +711,7 @@ def plan_seek(
   cfg: PlayConfig,
   *,
   heading_error_deg: Optional[float] = None,
+  odom_pose: Any = None,
 ) -> DriveNudge:
   """Look around the room until a person is seen, then follow until close (found).
 
@@ -673,7 +722,10 @@ def plan_seek(
   Give up after ``seek_giveup_s`` or ``seek_giveup_ticks``.
   """
   if cfg.seek_map:
-    _seek_map(mem, cfg).integrate(scene)
+    exp = _seek_map(mem, cfg)
+    if odom_pose is not None and getattr(odom_pose, "live", False):
+      exp.sync_pose(odom_pose.x, odom_pose.y, odom_pose.yaw_deg, live=True)
+    exp.integrate(scene)
   if _seek_should_giveup(mem, cfg):
     return DriveNudge("idle", reason="giveup")
 
@@ -868,9 +920,10 @@ def plan(
   cfg: PlayConfig,
   *,
   heading_error_deg: Optional[float] = None,
+  odom_pose: Any = None,
 ) -> DriveNudge:
   if mode == "follow":
     return plan_follow(scene, mem, cfg, heading_error_deg=heading_error_deg)
   if mode == "seek":
-    return plan_seek(scene, mem, cfg, heading_error_deg=heading_error_deg)
+    return plan_seek(scene, mem, cfg, heading_error_deg=heading_error_deg, odom_pose=odom_pose)
   return DriveNudge("idle", reason="idle")

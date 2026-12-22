@@ -1,11 +1,12 @@
-"""Local occupancy map for hide-and-seek (dead-reckoned pose + BEV/sectors).
+"""2D log-odds occupancy map + collision-free frontier planner for hide-and-seek.
 
-Not SLAM: pose is the sum of timed nudges. Good enough to prefer unexplored
-floor over retracing the same patch of carpet.
+Driven by live MCU wheel-encoder + LSM6 gyro odometry when available, falling
+back to timed dead-reckoning when offline/in unit tests.
 """
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
 from typing import Any, Optional
@@ -15,6 +16,24 @@ import numpy as np
 UNKNOWN = 0
 FREE = 1
 OCCUPIED = 2
+
+_LO_FREE = -0.65
+_LO_OCC = 1.35
+_LO_MIN = -4.0
+_LO_MAX = 6.0
+_LO_OCC_THRESH = 0.85
+_LO_FREE_THRESH = -0.25
+
+_DIRS_8 = (
+  (-1, 0, 1.0),
+  (1, 0, 1.0),
+  (0, -1, 1.0),
+  (0, 1, 1.0),
+  (-1, -1, 1.41421356),
+  (-1, 1, 1.41421356),
+  (1, -1, 1.41421356),
+  (1, 1, 1.41421356),
+)
 
 
 def decode_costmap(costmap: Any) -> Optional[np.ndarray]:
@@ -66,6 +85,56 @@ def encode_grid_rle(grid: np.ndarray) -> list[list[int]]:
   return runs
 
 
+def _inflate_mask(occ: np.ndarray, radius_cells: int) -> np.ndarray:
+  if radius_cells <= 0 or not occ.any():
+    return occ.copy()
+  n, m = occ.shape
+  out = occ.copy()
+  r2 = radius_cells * radius_cells
+  for dr in range(-radius_cells, radius_cells + 1):
+    for dc in range(-radius_cells, radius_cells + 1):
+      if dr == 0 and dc == 0:
+        continue
+      if dr * dr + dc * dc > r2:
+        continue
+      r_src_0 = max(0, -dr)
+      r_src_1 = min(n, n - dr)
+      c_src_0 = max(0, -dc)
+      c_src_1 = min(m, m - dc)
+      out[r_src_0 + dr : r_src_1 + dr, c_src_0 + dc : c_src_1 + dc] |= occ[
+        r_src_0:r_src_1, c_src_0:c_src_1
+      ]
+  return out
+
+
+def _person_wedges(scene: dict[str, Any]) -> list[tuple[float, float]]:
+  """Approximate (bearing_deg, dist_m) of detected people so they don't become permanent walls."""
+  objects = scene.get("objects")
+  if not isinstance(objects, list):
+    return []
+  out: list[tuple[float, float]] = []
+  for obj in objects:
+    if not isinstance(obj, dict):
+      continue
+    if str(obj.get("label") or "").replace("_", " ").strip().lower() != "person":
+      continue
+    try:
+      dist = float(obj.get("dist_m"))
+    except (TypeError, ValueError):
+      continue
+    if dist != dist or dist <= 0:
+      continue
+    cx = obj.get("cx")
+    if isinstance(cx, (int, float)) and cx == cx:
+      # cx in [-1, 1]: -1 = left (+30 deg), +1 = right (-30 deg)
+      bearing_deg = -float(cx) * 30.0
+    else:
+      b = str(obj.get("bearing") or "center").lower()
+      bearing_deg = 22.0 if b == "left" else (-22.0 if b == "right" else 0.0)
+    out.append((bearing_deg, dist))
+  return out
+
+
 class OccupancyMap:
   """Robot-centric at start: +x forward, +y left, yaw 0 = +x, left turn increases yaw."""
 
@@ -74,17 +143,21 @@ class OccupancyMap:
     *,
     res_m: float = 0.1,
     size_m: float = 12.0,
+    robot_radius_m: float = 0.30,
   ) -> None:
     self.res_m = max(0.05, float(res_m))
     self.size_m = max(4.0, float(size_m))
+    self.robot_radius_m = max(0.1, float(robot_radius_m))
     n = max(16, int(round(self.size_m / self.res_m)))
     self.n = n
     self.origin = n // 2
     self.grid = np.zeros((n, n), dtype=np.uint8)
+    self.log_odds = np.zeros((n, n), dtype=np.float32)
     self.seen = np.zeros((n, n), dtype=np.uint8)
     self.x = 0.0
     self.y = 0.0
     self.yaw_deg = 0.0
+    self.odom_live = False
     self.started = time.monotonic()
 
   def elapsed_s(self) -> float:
@@ -98,13 +171,25 @@ class OccupancyMap:
       "x": round(self.x, 2),
       "y": round(self.y, 2),
       "yaw": round(self.yaw_deg, 1),
+      "odom_live": bool(self.odom_live),
       "n": int(self.n),
       "res_m": float(self.res_m),
       "size_m": float(self.size_m),
       "grid": encode_grid_rle(self.grid),
     }
 
+  def sync_pose(self, x: float, y: float, yaw_deg: float, *, live: bool = True) -> None:
+    """Sync robot pose from live MCU wheel-encoder + IMU odometry."""
+    self.x = float(x)
+    self.y = float(y)
+    self.yaw_deg = (float(yaw_deg) + 180.0) % 360.0 - 180.0
+    self.odom_live = bool(live)
+    self._clear_robot_footprint()
+
   def apply_nudge(self, nudge: Any, cfg: Any) -> None:
+    """Dead-reckon fallback when live MCU odometry is not streaming."""
+    if self.odom_live:
+      return
     cmd = str(getattr(nudge, "cmd", "") or "")
     dur_ms = max(0, int(getattr(nudge, "dur_ms", 0) or 0))
     if dur_ms <= 0:
@@ -125,21 +210,74 @@ class OccupancyMap:
       self.x += dist * math.cos(rad)
       self.y += dist * math.sin(rad)
     self.yaw_deg = (self.yaw_deg + 180.0) % 360.0 - 180.0
-    self._stamp_cell(self.x, self.y, FREE)
+    self._clear_robot_footprint()
 
   def integrate(self, scene: dict[str, Any]) -> None:
+    self._clear_robot_footprint()
+    people = _person_wedges(scene)
     bev = decode_costmap(scene.get("costmap"))
     if bev is not None:
-      self._integrate_bev(bev, float((scene.get("costmap") or {}).get("res_m") or 0.05))
+      self._integrate_bev(
+        bev,
+        float((scene.get("costmap") or {}).get("res_m") or 0.05),
+        people=people,
+      )
       return
     sectors = scene.get("sectors") if isinstance(scene.get("sectors"), dict) else {}
-    self._integrate_sectors(sectors)
+    self._integrate_sectors(sectors, people=people)
+
+  def plan_path_to_frontier(self) -> list[tuple[float, float]]:
+    """Shortest collision-free world path from robot to best reachable frontier."""
+    start = self._world_to_idx(self.x, self.y)
+    if start is None:
+      return []
+    frontier = self._frontier_mask()
+    if not frontier.any():
+      return []
+
+    occ = self.grid == OCCUPIED
+    occ_n = (
+      np.roll(occ, 1, 0).astype(np.int16)
+      + np.roll(occ, -1, 0)
+      + np.roll(occ, 1, 1)
+      + np.roll(occ, -1, 1)
+    )
+    cand = frontier & (occ_n < 2)
+    if self.seen.any():
+      unseen = cand & (self.seen == 0)
+      if unseen.any():
+        cand = unseen
+    if not cand.any():
+      cand = frontier
+
+    inflate_r = max(1, int(round((self.robot_radius_m * 0.85) / self.res_m)))
+    for rad in (inflate_r, 0):
+      blocked = _inflate_mask(occ, rad) if rad > 0 else occ.copy()
+      # Keep immediate robot cell passable so we can plan out of tight margins.
+      sr, sc = start
+      for dr in range(-1, 2):
+        for dc in range(-1, 2):
+          rr, cc = sr + dr, sc + dc
+          if 0 <= rr < self.n and 0 <= cc < self.n:
+            blocked[rr, cc] = False
+
+      path = self._dijkstra_best_frontier(start, cand, occ_n, blocked)
+      if path:
+        return path
+    return []
 
   def frontier_bearing_deg(self) -> Optional[float]:
-    """Bearing to a far, open frontier in the robot frame (+ = left)."""
-    goal = self._best_frontier()
-    if goal is None:
+    """Bearing (+ = left) to a lookahead waypoint along a collision-free frontier path."""
+    path = self.plan_path_to_frontier()
+    if not path:
       return None
+    # Pick a waypoint ~0.75 m along the path so we curve around furniture rather than cutting corners.
+    lookahead_m = 0.75
+    goal = path[-1]
+    for wx, wy in path:
+      if math.hypot(wx - self.x, wy - self.y) >= lookahead_m:
+        goal = (wx, wy)
+        break
     dx = goal[0] - self.x
     dy = goal[1] - self.y
     rad = math.radians(self.yaw_deg)
@@ -183,7 +321,7 @@ class OccupancyMap:
         row, col = idx
         self.seen[row, col] = 1
         if r >= 0.45 and self.grid[row, col] == UNKNOWN:
-          self.grid[row, col] = OCCUPIED if r >= 0.9 else FREE
+          self._update_cell_rc(row, col, OCCUPIED if r >= 0.9 else FREE)
 
   def frontier_count(self) -> int:
     return int(np.count_nonzero(self._frontier_mask()))
@@ -203,21 +341,61 @@ class OccupancyMap:
     y = (self.origin - row) * self.res_m
     return x, y
 
+  def _clear_robot_footprint(self) -> None:
+    idx = self._world_to_idx(self.x, self.y)
+    if idx is None:
+      return
+    cr, cc = idx
+    for dr in range(-1, 2):
+      for dc in range(-1, 2):
+        rr, cc2 = cr + dr, cc + dc
+        if 0 <= rr < self.n and 0 <= cc2 < self.n:
+          self._update_cell_rc(rr, cc2, FREE)
+
+  def _update_cell_rc(self, row: int, col: int, value: int) -> None:
+    delta = _LO_OCC if value == OCCUPIED else _LO_FREE
+    lo = float(self.log_odds[row, col]) + delta
+    if lo < _LO_MIN:
+      lo = _LO_MIN
+    elif lo > _LO_MAX:
+      lo = _LO_MAX
+    self.log_odds[row, col] = lo
+    if lo >= _LO_OCC_THRESH:
+      self.grid[row, col] = OCCUPIED
+    elif lo <= _LO_FREE_THRESH:
+      self.grid[row, col] = FREE
+    else:
+      self.grid[row, col] = UNKNOWN
+
   def _stamp_cell(self, x: float, y: float, value: int) -> None:
     idx = self._world_to_idx(x, y)
     if idx is None:
       return
-    row, col = idx
-    if value == OCCUPIED:
-      self.grid[row, col] = OCCUPIED
-    elif self.grid[row, col] != OCCUPIED:
-      self.grid[row, col] = value
+    self._update_cell_rc(idx[0], idx[1], value)
 
-  def _integrate_bev(self, bev: np.ndarray, bev_res: float) -> None:
+  def _is_near_person(self, fwd: float, left: float, people: list[tuple[float, float]]) -> bool:
+    if not people:
+      return False
+    dist = math.hypot(fwd, left)
+    bearing = math.degrees(math.atan2(left, max(0.05, fwd)))
+    for p_deg, p_dist in people:
+      if abs(bearing - p_deg) <= 16.0 and abs(dist - p_dist) <= 0.65:
+        return True
+    return False
+
+  def _integrate_bev(
+    self,
+    bev: np.ndarray,
+    bev_res: float,
+    *,
+    people: list[tuple[float, float]] = (),
+  ) -> None:
     gh, gw = bev.shape[:2]
     yaw = math.radians(self.yaw_deg)
     cy, sy = math.cos(yaw), math.sin(yaw)
     res = max(0.04, float(bev_res))
+    # Aggregate per target grid cell first so one dense BEV scan counts as 1 observation per cell.
+    cell_obs: dict[tuple[int, int], int] = {}
     for row in range(gh):
       fwd = (gh - 1 - row) * res
       for col in range(gw):
@@ -225,11 +403,28 @@ class OccupancyMap:
         if cell == 255:
           continue
         left = ((gw - 1) * 0.5 - col) * res
+        is_occ = cell != 0
+        if is_occ and people and self._is_near_person(fwd, left, people):
+          continue
         wx = self.x + fwd * cy - left * sy
         wy = self.y + fwd * sy + left * cy
-        self._stamp_cell(wx, wy, FREE if cell == 0 else OCCUPIED)
+        idx = self._world_to_idx(wx, wy)
+        if idx is None:
+          continue
+        # Within a single scan, OCCUPIED takes priority over FREE on the same cell.
+        if is_occ:
+          cell_obs[idx] = OCCUPIED
+        elif idx not in cell_obs:
+          cell_obs[idx] = FREE
+    for (r, c), val in cell_obs.items():
+      self._update_cell_rc(r, c, val)
 
-  def _integrate_sectors(self, sectors: dict[str, Any]) -> None:
+  def _integrate_sectors(
+    self,
+    sectors: dict[str, Any],
+    *,
+    people: list[tuple[float, float]] = (),
+  ) -> None:
     wedges = (
       ("left", 50.0),
       ("center", 0.0),
@@ -248,11 +443,13 @@ class OccupancyMap:
         r = i * self.res_m
         self._stamp_cell(self.x + r * math.cos(bearing), self.y + r * math.sin(bearing), FREE)
       if dist < 4.5:
-        self._stamp_cell(
-          self.x + dist * math.cos(bearing),
-          self.y + dist * math.sin(bearing),
-          OCCUPIED,
-        )
+        near_p = any(abs(offset - p_deg) <= 22.0 and abs(dist - p_dist) <= 0.65 for p_deg, p_dist in people)
+        if not near_p:
+          self._stamp_cell(
+            self.x + dist * math.cos(bearing),
+            self.y + dist * math.sin(bearing),
+            OCCUPIED,
+          )
 
   def _frontier_mask(self) -> np.ndarray:
     free = self.grid == FREE
@@ -270,43 +467,69 @@ class OccupancyMap:
     mask[:, -1] = False
     return mask
 
-  def _best_frontier(self) -> Optional[tuple[float, float]]:
-    mask = self._frontier_mask()
-    occ = self.grid == OCCUPIED
-    occ_n = (
-      np.roll(occ, 1, 0).astype(np.int16)
-      + np.roll(occ, -1, 0)
-      + np.roll(occ, 1, 1)
-      + np.roll(occ, -1, 1)
-    )
-    mask &= occ_n < 2
-    # Prefer corners (one occupied neighbor) over deep open frontiers.
-    corner_mask = mask & (occ_n == 1)
-    open_mask = mask & (occ_n == 0)
-    if corner_mask.any():
-      mask = corner_mask
-    elif open_mask.any():
-      mask = open_mask
-    if self.seen.any():
-      far = mask & (self.seen == 0)
-      if far.any():
-        mask = far
-    if not mask.any():
-      return None
-    rows, cols = np.nonzero(mask)
-    best: Optional[tuple[float, float]] = None
+  def _dijkstra_best_frontier(
+    self,
+    start: tuple[int, int],
+    cand: np.ndarray,
+    occ_n: np.ndarray,
+    blocked: np.ndarray,
+  ) -> list[tuple[float, float]]:
+    n = self.n
+    sr, sc = start
+    max_cost = min(6.0, self.size_m * 0.5) / self.res_m
+    min_d = 0.55
+    max_d = min(4.5, self.size_m * 0.45)
+
+    dist = np.full((n, n), np.inf, dtype=np.float32)
+    dist[sr, sc] = 0.0
+    parent: dict[tuple[int, int], tuple[int, int]] = {}
+    pq: list[tuple[float, int, int]] = [(0.0, sr, sc)]
+
+    best_rc: Optional[tuple[int, int]] = None
     best_score = -1.0
-    min_d = 1.0
-    max_d = min(3.5, self.size_m * 0.35)
-    for row, col in zip(rows, cols):
-      x, y = self._idx_to_world(int(row), int(col))
-      d = math.hypot(x - self.x, y - self.y)
-      if d < min_d or d > max_d:
+
+    while pq:
+      cost, r, c = heapq.heappop(pq)
+      if cost > dist[r, c] + 1e-5:
         continue
-      # Corner cells score higher so we check room corners before deep openings.
-      corner_bonus = 1.6 if int(occ_n[row, col]) == 1 else 1.0
-      score = d * (3.0 - float(occ_n[row, col])) * corner_bonus
-      if score > best_score:
-        best_score = score
-        best = (x, y)
-    return best
+      if cost > max_cost:
+        break
+
+      # Check if any neighbor is a candidate frontier cell.
+      if cost > 0.0 and cand[r, c]:
+        path_m = cost * self.res_m
+        if min_d <= path_m <= max_d:
+          on = int(occ_n[r, c])
+          corner_bonus = 1.5 if on == 1 else 1.0
+          # Prefer reasonably close reachable frontiers so we explore systematically without ping-ponging.
+          score = corner_bonus * (3.0 - float(on)) / (0.6 + path_m * 0.35)
+          if score > best_score:
+            best_score = score
+            best_rc = (r, c)
+        continue  # Don't expand through UNKNOWN cells.
+
+      for dr, dc, step in _DIRS_8:
+        nr, nc = r + dr, c + dc
+        if nr <= 0 or nr >= n - 1 or nc <= 0 or nc >= n - 1:
+          continue
+        if blocked[nr, nc]:
+          continue
+        gval = int(self.grid[nr, nc])
+        if gval != FREE and not cand[nr, nc]:
+          continue
+        ncost = cost + step
+        if ncost < dist[nr, nc]:
+          dist[nr, nc] = ncost
+          parent[(nr, nc)] = (r, c)
+          heapq.heappush(pq, (ncost, nr, nc))
+
+    if best_rc is None:
+      return []
+
+    rev: list[tuple[float, float]] = []
+    cur: Optional[tuple[int, int]] = best_rc
+    while cur is not None and cur != start:
+      rev.append(self._idx_to_world(cur[0], cur[1]))
+      cur = parent.get(cur)
+    rev.reverse()
+    return rev

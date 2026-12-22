@@ -93,6 +93,13 @@ class DriveClient:
     """Stop the current segment without latching estop."""
     return self.publish_cmd({"cmd": "idle"})
 
+  def set_odometry(self, enabled: bool, *, period_ms: int = 50) -> dict[str, Any]:
+    """Enable/disable MCU ``KAL`` encoder+IMU streaming on robot/drive/odo."""
+    body: dict[str, Any] = {"cmd": "kal", "on": 1 if enabled else 0}
+    if enabled:
+      body["period"] = max(10, min(200, int(period_ms)))
+    return self.publish_cmd(body)
+
   def estop(self) -> dict[str, Any]:
     """Immediate estop latch (needs a later clear)."""
     if self._client is None:

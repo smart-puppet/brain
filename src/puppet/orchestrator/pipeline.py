@@ -306,6 +306,7 @@ class Orchestrator:
       try:
         from puppet.mqtt.drive import DriveClient
         from puppet.mqtt.scene import SceneIngest
+        from puppet.play.odometry import OdomTracker
         from puppet.play.policy import PlayConfig
         from puppet.play.supervisor import PlaySupervisor
 
@@ -341,6 +342,14 @@ class Orchestrator:
         if self._drive is not None:
           self._drive.turn_speed = speeds["follow_turn"]
         self._play_scene = play_scene
+        odom_cfg = play_cfg.get("odom", {}) or {}
+        odom_tracker = OdomTracker(
+          meters_per_count=float(odom_cfg.get("meters_per_count", 0.00028)),
+          wheel_base_m=float(odom_cfg.get("wheel_base_m", 0.105)),
+          gyro_deg_per_s_per_lsb=float(odom_cfg.get("gyro_deg_per_s_per_lsb", 0.035)),
+          gyro_z_sign=float(odom_cfg.get("gyro_z_sign", 1.0)),
+          gyro_deadband_lsb=int(odom_cfg.get("gyro_deadband_lsb", 8)),
+        )
         self._play = PlaySupervisor(
           scene=play_scene,
           drive=self._drive,
@@ -349,16 +358,16 @@ class Orchestrator:
             obstacle_m=float(follow.get("obstacle_m", 0.8)),
             sector_block_m=float(follow.get("sector_block_m", 0.7)),
             forward_speed=speeds["forward"],
-            forward_dur_ms=int(follow.get("forward_dur_ms", 700)),
+            forward_dur_ms=int(follow.get("forward_dur_ms", 450)),
             backward_speed=int(follow.get("backward_speed", follow.get("forward_speed", 105))),
             backward_dur_ms=int(follow.get("backward_dur_ms", follow.get("forward_dur_ms", 500))),
             turn_speed=speeds["follow_turn"],
             seek_turn_speed=speeds["seek_turn"],
             turn_dur_ms=int(follow.get("turn_dur_ms", 280)),
-            search_turn_dur_ms=int(follow.get("search_turn_dur_ms", 500)),
+            search_turn_dur_ms=int(follow.get("search_turn_dur_ms", 420)),
             search_turn_ticks=int(follow.get("search_turn_ticks", 1)),
             search_forward_ticks=int(follow.get("search_forward_ticks", 12)),
-            search_forward_dur_ms=int(follow.get("search_forward_dur_ms", 900)),
+            search_forward_dur_ms=int(follow.get("search_forward_dur_ms", 650)),
             lost_ticks_max=int(follow.get("lost_ticks", 2)),
             found_m=float(follow.get("found_m", 2.0)),
             seek_giveup_ticks=int(follow.get("seek_giveup_ticks", 240)),
@@ -378,6 +387,11 @@ class Orchestrator:
             seek_open_m=float(follow.get("seek_open_m", 1.4)),
             robot_radius_m=float(follow.get("robot_radius_m", 0.35)),
             seek_clearance_m=float(follow.get("seek_clearance_m", 1.15)),
+            camera_hfov_deg=float(follow.get("camera_hfov_deg", 62.0)),
+            follow_center_deadband=float(follow.get("follow_center_deadband", 0.18)),
+            follow_turn_gain=float(follow.get("follow_turn_gain", 0.85)),
+            follow_min_turn_ms=int(follow.get("follow_min_turn_ms", 100)),
+            follow_use_doa=bool(follow.get("follow_use_doa", True)),
             alive_jitter=float(follow.get("alive_jitter", 0.25)),
             floor_block_pct=float(follow.get("floor_block_pct", 0.12)),
             unstick_after=int(follow.get("unstick_after", 2)),
@@ -391,6 +405,10 @@ class Orchestrator:
           cmd_topic=str(mqtt_cfg.get("play_cmd_topic", "robot/play/cmd")),
           status_topic=str(mqtt_cfg.get("play_status_topic", "robot/play/status")),
           speeds_topic=str(mqtt_cfg.get("play_speeds_topic", "robot/play/speeds")),
+          drive_odo_topic=str(mqtt_cfg.get("drive_odo_topic", "robot/drive/odo")),
+          drive_status_topic=str(mqtt_cfg.get("drive_status_topic", "robot/drive/status")),
+          odom=odom_tracker,
+          odom_period_ms=int(odom_cfg.get("period_ms", 50)),
           busy_fn=self._is_voice_busy,
           heading_fn=self._play_heading_error,
           announce_fn=self._announce_play_event,

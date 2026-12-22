@@ -320,7 +320,7 @@ def test_follow_turns_off_frame_even_when_something_is_close() -> None:
 
 
 def test_follow_avoids_closer_obstacle() -> None:
-  cfg = PlayConfig(obstacle_m=0.5, person_margin_m=0.2)
+  cfg = PlayConfig(obstacle_m=0.5, sector_block_m=0.5, person_margin_m=0.2)
   scene = {
     "closest_m": 0.4,
     "sectors": {"left": 1.5, "center": 0.4, "right": 0.6},
@@ -328,10 +328,16 @@ def test_follow_avoids_closer_obstacle() -> None:
   }
   mem = PlayMemory()
   nudge = plan_follow(scene, mem, cfg)
-  assert nudge.reason != "unstick"
-  assert nudge.cmd == "forward"
-  second = plan_follow(scene, mem, cfg)
-  assert second.reason != "unstick"
+  assert nudge.reason == "avoid"
+  assert nudge.cmd == "turn_left"
+  tight = {
+    "closest_m": 0.4,
+    "sectors": {"left": 0.4, "center": 0.4, "right": 0.4},
+    "objects": [{"label": "person", "dist_m": 2.0, "bearing": "center"}],
+  }
+  blocked = plan_follow(tight, mem, cfg)
+  assert blocked.cmd == "idle"
+  assert blocked.reason == "blocked"
 
 
 def test_stuck_signal_is_ignored() -> None:
@@ -798,3 +804,115 @@ def test_alive_jitter_still_searches() -> None:
   assert set(cmds) <= {"turn_left", "turn_right", "forward"}
   assert "forward" in cmds
   assert any(cmd.startswith("turn_") for cmd in cmds)
+
+
+def test_follow_proportional_cx_steering_and_deadband() -> None:
+  cfg = PlayConfig(turn_ms_per_deg=8, camera_hfov_deg=60.0, follow_turn_gain=1.0, follow_min_turn_ms=100)
+  base_sectors = {"left": 2.5, "center": 2.5, "right": 2.5}
+  # Centered within deadband -> forward (no random wiggle even with alive_jitter > 0)
+  centered = {
+    "closest_m": 2.5,
+    "sectors": base_sectors,
+    "objects": [{"label": "person", "dist_m": 2.5, "bearing": "center", "cx": 0.10}],
+  }
+  cfg_jit = PlayConfig(alive_jitter=0.5)
+  for _ in range(20):
+    n = plan_follow(centered, PlayMemory(rng=random.Random(3)), cfg_jit)
+    assert n.cmd == "forward"
+    assert n.reason == "approach"
+
+  # Small offset turns less than large offset
+  small = {
+    "closest_m": 2.5,
+    "sectors": base_sectors,
+    "objects": [{"label": "person", "dist_m": 2.5, "bearing": "left", "cx": -0.30}],
+  }
+  large = {
+    "closest_m": 2.5,
+    "sectors": base_sectors,
+    "objects": [{"label": "person", "dist_m": 2.5, "bearing": "right", "cx": 0.85}],
+  }
+  n_small = plan_follow(small, PlayMemory(), cfg)
+  n_large = plan_follow(large, PlayMemory(), cfg)
+  assert n_small.cmd == "turn_left"
+  assert n_large.cmd == "turn_right"
+  assert n_small.dur_ms < n_large.dur_ms
+
+
+def test_follow_uses_doa_hint_when_lost() -> None:
+  cfg = PlayConfig(follow_use_doa=True, doa_deadband_deg=25.0)
+  empty = {"closest_m": 2.5, "sectors": {"left": 2.5, "center": 2.5, "right": 2.5}, "objects": []}
+  nudge = plan_follow(empty, PlayMemory(), cfg, heading_error_deg=60.0)
+  assert nudge.cmd == "turn_right"
+  assert nudge.reason == "scan"
+
+
+def test_odom_tracker_fuses_encoders_and_gyro() -> None:
+  from puppet.play.odometry import OdomTracker
+
+  odom = OdomTracker(meters_per_count=0.001, gyro_deg_per_s_per_lsb=0.035, gyro_z_sign=1.0)
+  odom.update_kalman({"t_ms": 1000, "left": 0, "right": 0, "gz": 0}, now=1.0)
+  # Roll straight forward 100 counts = 0.10 m in 100 ms
+  p = odom.update_kalman({"t_ms": 1100, "left": 100, "right": 100, "gz": 0}, now=1.1)
+  assert p.live
+  assert abs(p.x - 0.10) < 1e-4
+  assert abs(p.y) < 1e-4
+  assert abs(p.yaw_deg) < 1e-4
+
+  # Pure left spin: gz = +2000 LSB * 0.035 deg/s = 70 deg/s for 0.5 s = +35 deg
+  p = odom.update_kalman({"t_ms": 1600, "left": 100, "right": 100, "gz": 2000}, now=1.6)
+  assert abs(p.yaw_deg - 35.0) < 0.2
+
+  # Vertical Balboa 32U4 PCB (ax ≈ +16384 = +1g upright): yaw rate lives on gx, not gz!
+  odom_v = OdomTracker(meters_per_count=0.001, gyro_deg_per_s_per_lsb=0.035, gyro_z_sign=1.0)
+  odom_v.update_kalman(
+    {"t_ms": 100, "left": 0, "right": 0, "gx": 0, "gy": 0, "gz": 0, "ax": 16800, "ay": 0, "az": 0},
+    now=1.0,
+  )
+  pv = odom_v.update_kalman(
+    {"t_ms": 600, "left": 0, "right": 0, "gx": 2000, "gy": 0, "gz": 0, "ax": 16800, "ay": 0, "az": 0},
+    now=1.5,
+  )
+  assert abs(pv.yaw_deg - 35.0) < 0.2
+
+  # MCU unstick event sets is_unsticking window
+  odom.update_status({"event": "unstick", "moves": [{"cmd": "backward", "dur": 500}]}, now=2.0)
+  assert odom.is_unsticking(now=2.2)
+  assert not odom.is_unsticking(now=5.0)
+
+
+def test_explore_log_odds_clears_phantom_wall_and_plans_around_couch() -> None:
+  import numpy as np
+
+  from puppet.play.explore import FREE, OCCUPIED, OccupancyMap
+
+  mp = OccupancyMap(res_m=0.1, size_m=8.0, robot_radius_m=0.25)
+  # Stamp a phantom wall once, then observe FREE 3 times -> wall clears!
+  mp._stamp_cell(1.0, 0.0, OCCUPIED)
+  r, c = mp._world_to_idx(1.0, 0.0)
+  assert mp.grid[r, c] == OCCUPIED
+  for _ in range(3):
+    mp._stamp_cell(1.0, 0.0, FREE)
+  assert mp.grid[r, c] == FREE
+
+  # Build a room with a couch straight ahead (+x) and an open corridor to the left (+y)
+  mp2 = OccupancyMap(res_m=0.1, size_m=8.0, robot_radius_m=0.2)
+  mp2.sync_pose(0.0, 0.0, 0.0, live=True)
+  # Free floor around robot and curving left around a wall at x=0.8, y in [-0.6, 0.4]
+  for ix in range(-2, 16):
+    for iy in range(-6, 14):
+      mp2._stamp_cell(ix * 0.1, iy * 0.1, FREE)
+  for iy in range(-6, 6):
+    for _ in range(3):
+      mp2._stamp_cell(0.8, iy * 0.1, OCCUPIED)
+  path = mp2.plan_path_to_frontier()
+  assert len(path) > 0
+  # Every waypoint along the planned path must avoid the occupied couch cells.
+  for wx, wy in path[:-1]:
+    idx = mp2._world_to_idx(wx, wy)
+    assert idx is not None
+    assert mp2.grid[idx[0], idx[1]] != OCCUPIED
+
+  # Live odom suppresses dead-reckoned nudge drift
+  mp2.apply_nudge(type("N", (), {"cmd": "turn_left", "dur_ms": 800, "speed": 120})(), PlayConfig())
+  assert mp2.yaw_deg == 0.0

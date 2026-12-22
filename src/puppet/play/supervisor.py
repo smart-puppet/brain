@@ -11,6 +11,7 @@ from typing import Any, Callable, Optional
 
 from puppet.mqtt.drive import DriveClient
 from puppet.mqtt.scene import SceneIngest
+from puppet.play.odometry import OdomTracker
 from puppet.play.policy import DriveNudge, PlayConfig, PlayMemory, plan
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,10 @@ class PlaySupervisor:
     cmd_topic: str = "robot/play/cmd",
     status_topic: str = "robot/play/status",
     speeds_topic: str = "robot/play/speeds",
+    drive_odo_topic: str = "robot/drive/odo",
+    drive_status_topic: str = "robot/drive/status",
+    odom: Optional[OdomTracker] = None,
+    odom_period_ms: int = 50,
     busy_fn: Optional[BusyFn] = None,
     heading_fn: Optional[Callable[[], Optional[float]]] = None,
     announce_fn: Optional[Callable[[str], None]] = None,
@@ -51,6 +56,12 @@ class PlaySupervisor:
     self.cmd_topic = cmd_topic
     self.status_topic = status_topic
     self.speeds_topic = speeds_topic
+    self.drive_odo_topic = drive_odo_topic
+    self.drive_status_topic = drive_status_topic
+    self._odom = odom or OdomTracker()
+    self._odom_period_ms = max(20, min(200, int(odom_period_ms)))
+    self._last_capture_move_seq = -1
+    self._moved_since_capture = True
     self._busy_fn = busy_fn
     self._heading_fn = heading_fn
     self._announce_fn = announce_fn
@@ -119,6 +130,14 @@ class PlaySupervisor:
       }
       if announce and not same and mode == "seek":
         self._pending_announce = "seek"
+    if not same:
+      if mode in ("follow", "seek"):
+        self._odom.reset()
+        self._last_capture_move_seq = -1
+        self._moved_since_capture = True
+        self._drive.set_odometry(True, period_ms=self._odom_period_ms)
+      else:
+        self._drive.set_odometry(False)
     if mode == "idle":
       self._idle(force=True)
     if not same:
@@ -192,6 +211,10 @@ class PlaySupervisor:
     def _on_connect(c, userdata, flags, reason_code, properties=None):
       c.subscribe(self.cmd_topic, qos=1)
       c.subscribe(self.speeds_topic, qos=1)
+      if self.drive_odo_topic:
+        c.subscribe(self.drive_odo_topic, qos=0)
+      if self.drive_status_topic:
+        c.subscribe(self.drive_status_topic, qos=0)
 
     def _on_message(c, userdata, msg):
       try:
@@ -201,6 +224,12 @@ class PlaySupervisor:
       if not isinstance(payload, dict):
         return
       topic = msg.topic or ""
+      if topic == self.drive_odo_topic:
+        self._odom.update_kalman(payload)
+        return
+      if topic == self.drive_status_topic:
+        self._odom.update_status(payload)
+        return
       if topic == self.speeds_topic:
         self.apply_speeds(payload)
         return
@@ -250,6 +279,8 @@ class PlaySupervisor:
     result = self._drive.nudge(nudge.cmd, dur_ms=nudge.dur_ms, speed=nudge.speed)
     if result.get("ok"):
       self._last_cmd = nudge.cmd
+      if nudge.dur_ms > 0:
+        self._moved_since_capture = True
       logger.info(
         "Play drive %s speed=%s dur=%sms reason=%s",
         nudge.cmd,
@@ -289,7 +320,14 @@ class PlaySupervisor:
       if busy:
         # Skip motion ticks; status.busy pauses the DeepStream camera pipeline.
         continue
-      result = self._scene.request_capture()
+      if self._odom.is_unsticking():
+        # Let the MCU auto-unstick sequence finish without preempting it.
+        continue
+      cur_seq = self._odom.move_seq()
+      reset_floor = self._moved_since_capture or (cur_seq != self._last_capture_move_seq)
+      result = self._scene.request_capture(reset_floor=reset_floor)
+      self._last_capture_move_seq = cur_seq
+      self._moved_since_capture = False
       if not result.get("ok"):
         age = self._scene.scene_age_s()
         cached = self._scene.latest_scene()
@@ -314,7 +352,15 @@ class PlaySupervisor:
           heading_error_deg = self._heading_fn()
         except Exception:
           heading_error_deg = None
-      nudge = plan(mode_now, result, mem, cfg, heading_error_deg=heading_error_deg)
+      odom_pose = self._odom.pose()
+      nudge = plan(
+        mode_now,
+        result,
+        mem,
+        cfg,
+        heading_error_deg=heading_error_deg,
+        odom_pose=odom_pose,
+      )
       person = nudge.person or {}
       status = {
         "mode": mode_now,
@@ -344,12 +390,13 @@ class PlaySupervisor:
       if mode_now == "seek" and status.get("explore"):
         exp = status["explore"]
         logger.info(
-          "Play explore frontiers=%s known=%s pose=%.2f,%.2f yaw=%.0f",
+          "Play explore frontiers=%s known=%s pose=%.2f,%.2f yaw=%.0f odom=%s",
           exp.get("frontiers"),
           exp.get("known"),
           exp.get("x") or 0.0,
           exp.get("y") or 0.0,
           exp.get("yaw") or 0.0,
+          "live" if exp.get("odom_live") else "dr",
         )
       self._apply(nudge)
       self._publish_status()
