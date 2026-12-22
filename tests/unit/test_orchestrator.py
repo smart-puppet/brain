@@ -1077,6 +1077,38 @@ def test_trust_aec_barge_in_respects_grace_period() -> None:
   assert orch.state == PipelineState.SPEAKING
 
 
+def test_cancelled_reply_blocks_straggler_tts_phrase_begin_and_chunk() -> None:
+  from puppet.tts.types import TtsChunk
+
+  cfg = _base_cfg()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts())
+  )
+
+  class _WriteProbe(PlaybackProbe):
+    def __init__(self) -> None:
+      super().__init__()
+      self.played_bytes = 0
+
+    def play_int16(self, pcm: bytes) -> None:
+      self.played_bytes += len(pcm)
+
+  probe = _WriteProbe()
+  orch._playback = probe  # type: ignore[assignment]
+  orch._playback_warmed = True
+  orch._reply_in_progress = False
+  orch._set_state(PipelineState.SPEAKING)
+
+  orch._on_tts_phrase_begin("Straggler phrase.")
+  orch._play_tts_chunk(
+    "Straggler phrase.",
+    TtsChunk(samples=np.zeros(256, dtype=np.float32)),
+  )
+
+  assert probe.resume_calls == 0
+  assert probe.played_bytes == 0
+
+
 def test_vad_restart_during_tail_preserves_draft() -> None:
   cfg = _base_cfg()
   cfg["vad"] = {"enabled": True, "gate_stt": True}

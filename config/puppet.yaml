@@ -11,7 +11,7 @@ puppet:
   # --- LLM → TTS phrasing ---
   phrase_delimiters: ".?!,;:\n"
   min_phrase_chars: 8
-  min_first_phrase_chars: 8
+  min_first_phrase_chars: 4
   first_phrase_max_wait_ms: 0
 
   # --- Echo / bleed guard (regular-mic; ReSpeaker trust_aec forces these to 0) ---

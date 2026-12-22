@@ -654,8 +654,8 @@ class Orchestrator:
     logger.info("Barge-in — cancelling playback")
     self._reply_in_progress = False
     self._abort_playback()
-    self._worker.stop()
     self._tts_pipeline.stop()
+    self._worker.stop()
     self._stop_tts_playback()
     self._unmute_playback()
     self._resume_stt_after_llm()
@@ -1829,6 +1829,10 @@ class Orchestrator:
     self._stt_reset()
 
   def _on_tts_phrase_begin(self, text: str) -> None:
+    if not self._reply_in_progress:
+      if self._playback is not None and self._respeaker_interrupt_active:
+        self._playback.abort()
+      return
     self._recent_tts_phrases.append(text)
     self._spoken_reply_corpus = f"{self._spoken_reply_corpus} {text}".strip()
     self._open_playback()
@@ -1858,7 +1862,7 @@ class Orchestrator:
     return lead_in_ms
 
   def _play_tts_chunk(self, phrase: str, chunk: TtsChunk) -> None:
-    if self.state == PipelineState.LISTENING and not self._reply_in_progress:
+    if not self._reply_in_progress:
       return
     assert self._playback is not None
     first_chunk = not self._tts_logged_current
