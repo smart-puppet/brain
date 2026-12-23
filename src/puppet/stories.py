@@ -12,7 +12,6 @@ random order, and none again until all of them have been told.
 
 from __future__ import annotations
 
-import json
 import logging
 import random
 import re
@@ -21,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from puppet.forget import child_key
+from puppet.heard import HeardList
 
 logger = logging.getLogger(__name__)
 
@@ -151,7 +151,7 @@ class StoryLibrary:
     # The band written for the age closest to the child's (the older one on a tie).
     self.band = max(bands, key=lambda b: (-abs(b - age), b)) if bands and age is not None else None
     self._stories = [s for s in stories if self.band is None or s.age == self.band]
-    self._state_path = self._dir / f"read_{self._child}.json"
+    self._heard = HeardList(self._dir / f"read_{self._child}.json", what=f"Stories for {self._child}")
     if self._stories:
       logger.info(
         "Stories: %d in %s for %s%s",
@@ -188,35 +188,14 @@ class StoryLibrary:
     )
     return bool(offered and len(text.split()) <= 4 and re.search(_YES[lang], text))
 
-  def _read_ids(self) -> list[str]:
-    try:
-      data = json.loads(self._state_path.read_text(encoding="utf-8"))
-      return [str(x) for x in data.get("read", [])]
-    except (OSError, ValueError):
-      return []
-
   def next_story(self) -> Story | None:
     """A story this child has not heard yet (starts over once all are told)."""
-    if not self._stories:
-      return None
-    read = self._read_ids()
-    unread = [s for s in self._stories if s.id not in read]
-    if not unread:
-      logger.info("Stories: %s has heard all %d — starting over", self._child, len(self._stories))
-      last = read[-1] if read else None
-      unread = [s for s in self._stories if s.id != last] or list(self._stories)
-    return self._rng.choice(unread)
+    chosen = self._heard.choose([s.id for s in self._stories], self._rng)
+    return next((s for s in self._stories if s.id == chosen), None)
 
   def mark_read(self, story: Story) -> None:
     """Remember a story that was told to the end."""
-    read = self._read_ids()
-    if all(s.id in read or s.id == story.id for s in self._stories):
-      read = []  # every story told: the next round starts fresh
-    read = [x for x in read if x != story.id] + [story.id]
-    try:
-      self._state_path.write_text(json.dumps({"read": read}), encoding="utf-8")
-    except OSError as exc:
-      logger.warning("Stories: could not save progress (%s)", exc)
+    self._heard.add(story.id, [s.id for s in self._stories])
 
   def spoken(self, story: Story) -> str:
     """The story as the puppet says it, with a title line and an ending."""

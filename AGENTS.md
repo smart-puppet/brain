@@ -43,6 +43,20 @@ opinion) is in `journalctl -u puppet-brain` at DEBUG.
 libtranscribe (about 5 minutes on the Jetson; the CUDA variant takes over an
 hour and is not needed). The model file is listed in `docs/deployment.md`.
 
+## Stories and songs
+
+- Stories: `brain/stories/stories.<de|fr|en>.txt` (format in `src/puppet/stories.py`).
+  The profile key `child_age` picks the age band; `brain/stories/read_<child>.json`
+  holds what the child has heard.
+- Songs: `brain/songs/songs.de.json` plus one wav per song (format in
+  `src/puppet/songs.py`). They are recordings: the voice cannot sing live.
+  To add or change one, on the PC in `elmo-audio/sing/` (not in git):
+  `songs_de.py` (words and notes) → `sing.py` (first pass with the Piper voice)
+  → `convert.sh` (trained singing voice, RVC model in `rvc/`) → `package.py`
+  (loudness, jaw movements, writes `brain/songs/`), then copy `brain/songs/` to
+  the robot. `check_pitch.py` compares a render with its score.
+- Both live under `brain/`, which is not in git.
+
 ## Things that bite
 
 - Never change files under the robot's `.venv` or `build/` while the brain runs

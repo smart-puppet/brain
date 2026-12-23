@@ -27,3 +27,5 @@ class TtsChunk:
   mouth_timeline: list[MouthEvent] | None = None
   phoneme_hold_ms: list[int] | None = None
   word_cues: list[WordCue] | None = None
+  # Part of one unbroken recording (a song): no pause or fade between chunks.
+  continuous: bool = False

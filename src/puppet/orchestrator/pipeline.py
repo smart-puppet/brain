@@ -37,6 +37,7 @@ from puppet.orchestrator.face import (
 from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
 from puppet.orchestrator.turns import looks_incomplete
+from puppet.songs import create_song_library
 from puppet.stories import create_story_library
 from puppet.llm.perf import format_llama_perf, format_llama_perf_cli
 from puppet.orchestrator.latency import TurnLatencyTracker, format_turn_latency_line
@@ -206,6 +207,10 @@ class Orchestrator:
     self._stories = create_story_library(config)
     self._story_being_told = None
     self._last_reply_was_story = False
+    self._songs = create_song_library(config)
+    self._song_being_sung = None
+    self._last_reply_was_song = False
+    self._song_barge_in = bool((config.get("songs") or {}).get("barge_in", False))
     self._story_barge_in_hold_s = (
       int((config.get("stories") or {}).get("barge_in_hold_ms", 1000)) / 1000.0
     )
@@ -404,10 +409,11 @@ class Orchestrator:
     self._face_search_thread: threading.Thread | None = None
     self._face_search_cancel = threading.Event()
     self._face_moving_until = 0.0
+    self._motion_noise_tail_s = int(rs_cfg.get("motion_noise_tail_ms", 400)) / 1000.0
     self._face_search_step_deg = float(rs_cfg.get("face_search_step_deg", 45))
-    self._face_search_looks = int(rs_cfg.get("face_search_looks", 2))
+    self._face_search_looks = int(rs_cfg.get("face_search_looks", 0))
     self._face_search_limit_deg = float(rs_cfg.get("face_search_limit_deg", 140))
-    self._face_search_return = bool(rs_cfg.get("face_search_return", True))
+    self._face_search_return = bool(rs_cfg.get("face_search_return", False))
     if self._drive is not None and bool(rs_cfg.get("face_use_vision", False)) and mqtt_cfg:
       try:
         from puppet.mqtt.scene import SceneIngest
@@ -561,6 +567,7 @@ class Orchestrator:
       play_chunk=self._play_tts_chunk,
       on_phrase_begin=self._on_tts_phrase_begin,
       on_phrase_end=self._on_tts_phrase_end,
+      clip_source=self._song_clip,
     )
     self._vision_lang = language_locale(
       str((config.get("language") or {}).get("active") or "en")
@@ -1010,6 +1017,10 @@ class Orchestrator:
       return False
     if self._barge_in_grace_active():
       return False
+    if self._chassis_moving():
+      return False  # motor noise must not cancel the reply
+    if self._song_being_sung is not None and not self._song_barge_in:
+      return False  # singing along is not an interruption
     return True
 
   def _looks_like_barge_in(self, mic: np.ndarray) -> bool:
@@ -1178,6 +1189,7 @@ class Orchestrator:
       own_voice = (
         self._tts_playback_active
         or time.monotonic() - self._tts_playback_ended_at < self._vad_boost_holdoff_s
+        or self._chassis_moving()  # the motors are as loud in the mic as a voice
       )
       self._vad.input_gain = 1.0 if own_voice else self._vad_input_gain
       self._vad.threshold = self._vad_speaking_threshold if own_voice else self._vad_threshold
@@ -1409,6 +1421,8 @@ class Orchestrator:
       "announce": self._play_announce_active,
       "yield_cap": self._continuation_yields >= 2,
       "no_draft": not self.conversation.draft_user.strip(),
+      # Turning toward the speaker is loud: that is not the child talking on.
+      "moving": self._chassis_moving(),
     }
     if any(blockers.values()):
       logger.debug(
@@ -1590,23 +1604,39 @@ class Orchestrator:
       logger.info("See-question with no fresh CameraJSON — capture before reply")
 
     self._story_being_told = None
-    if self._stories is not None and self._stories.wants_story(
-      prompt,
-      previous_reply=self._last_assistant_text(),
-      after_story=self._last_reply_was_story,
+    self._song_being_sung = None
+    previous_reply = self._last_assistant_text()
+    scripted: str | list[str] | None = None
+    if self._songs is not None and self._songs.wants_song(
+      prompt, previous_reply=previous_reply, after_song=self._last_reply_was_song
+    ):
+      self._song_being_sung = self._songs.next_song()
+    elif self._stories is not None and self._stories.wants_story(
+      prompt, previous_reply=previous_reply, after_story=self._last_reply_was_story
     ):
       self._story_being_told = self._stories.next_story()
-    story = self._story_being_told
+    song, story = self._song_being_sung, self._story_being_told
+    self._last_reply_was_song = song is not None
     self._last_reply_was_story = story is not None
-    if story is not None:
+    if song is not None:
+      logger.info("Song for %r: %s (%s)", prompt, song.title, song.id)
+      scripted = self._songs.phrases(song)
+    elif story is not None:
       logger.info("Story for %r: %s (%s)", prompt, story.title, story.id)
+      scripted = self._stories.spoken(story)
     epoch = self._worker.start(
       self.conversation,
       on_token=self._on_llm_token,
       on_done=self._on_generation_done,
-      scripted=self._stories.spoken(story) if story is not None else None,
+      scripted=scripted,
     )
     self.bus.emit("generation_started", draft=self.conversation.draft_user, epoch=epoch)
+
+  def _song_clip(self, phrase: str):
+    """Audio of a "♪<id>" phrase (a song recording), or None for text the voice speaks."""
+    if self._songs is None:
+      return None
+    return self._songs.clip(phrase, self.tts.sample_rate())
 
   def _last_assistant_text(self) -> str:
     for message in reversed(self.conversation.messages):
@@ -1616,6 +1646,9 @@ class Orchestrator:
 
   def _story_interrupted(self) -> None:
     """A story cut short counts as told once the child has heard most of it."""
+    if self._song_being_sung is not None:
+      logger.info("Song %s interrupted — it may come up again", self._song_being_sung.id)
+      self._song_being_sung = None
     story, self._story_being_told = self._story_being_told, None
     if story is None or self._stories is None:
       return
@@ -1934,6 +1967,13 @@ class Orchestrator:
     )
     self._face_glimpse_thread.start()
 
+  def _chassis_moving(self) -> bool:
+    """True while the wheels turn (and just after): the mic hears the motors, not the room."""
+    drive = self._drive
+    if drive is None:
+      return False
+    return time.monotonic() < float(getattr(drive, "moving_until", 0.0)) + self._motion_noise_tail_s
+
   def _face_turn(self, deg: float, *, source: str, limit_deg: float | None = None) -> dict:
     """Turn the chassis and remember until when pictures show the old direction."""
     assert self._drive is not None
@@ -2205,6 +2245,17 @@ class Orchestrator:
     self._log_turn_summary()
     self._resume_stt_after_llm()
 
+    song = self._song_being_sung
+    if song is not None and self._songs is not None:
+      self._song_being_sung = None
+      self._songs.mark_sung(song)
+      self._finish_spoken_turn(
+        self._songs.summary(song),
+        user_text=self.conversation.commit_draft(),
+        tag=" (song)",
+      )
+      return
+
     story = self._story_being_told
     if story is not None and self._stories is not None:
       # Told to the end: it will not come up again. The history keeps a short
@@ -2435,7 +2486,9 @@ class Orchestrator:
     first_chunk = not self._tts_logged_current
     samples = chunk.samples
     lead_in_ms = self._tts_lead_in_ms(phrase) if first_chunk else 0
-    pad_ms = max(lead_in_ms, self._tts_pause_before_chunk(samples))
+    # A recording is one unbroken piece: no pause is inserted between its chunks.
+    inside_recording = chunk.continuous and not first_chunk
+    pad_ms = max(lead_in_ms, 0 if inside_recording else self._tts_pause_before_chunk(samples))
     lead_in_samples = int(self.tts.sample_rate() * pad_ms / 1000)
     if pad_ms > 0:
       samples = prepend_lead_in_silence(
@@ -2454,6 +2507,8 @@ class Orchestrator:
         playback_delay_samples=self._mouth_playback_delay_samples,
         source=self._mouth_granularity,
       )
+    elif chunk.continuous:
+      pass  # a held note or a rest: the jaw stays as the last event left it
     elif self.tts.has_mouth_timeline and self._mouth_mode == "word" and int(samples.size) > 0:
       fallback = shift_timeline(
         [
@@ -2506,7 +2561,9 @@ class Orchestrator:
       self._tts_logged_current = True
     # Fade the speech itself, then pad: fading the padded buffer would leave the onset unfaded.
     conditioned = prepend_lead_in_silence(
-      condition_tts_chunk(chunk.samples, self.tts.sample_rate()),
+      condition_tts_chunk(
+        chunk.samples, self.tts.sample_rate(), fade_ms=0.0 if chunk.continuous else 6.0
+      ),
       self.tts.sample_rate(),
       pad_ms,
     )
@@ -2565,7 +2622,10 @@ class Orchestrator:
     if self._speech_active and self._last_mic_rms > self._utterance_peak_rms:
       self._utterance_peak_rms = self._last_mic_rms
     self._handle_vad_events(mic)
-    self._respeaker_doa.poll(speech_active=self._user_speaking_now())
+    # A direction measured while the motors run is the direction of the motors.
+    self._respeaker_doa.poll(
+      speech_active=self._user_speaking_now() and not self._chassis_moving()
+    )
     self._unlock_fresh_speech()
     if (
       self._respeaker_interrupt_enabled

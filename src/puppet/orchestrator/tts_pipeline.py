@@ -4,7 +4,7 @@ import logging
 import queue
 import threading
 import time
-from typing import Callable, Protocol
+from typing import Callable, Iterator, Protocol
 
 from puppet.tts.base import TtsBackend
 from puppet.tts.types import TtsChunk
@@ -33,8 +33,11 @@ class PhraseTtsPipeline:
     play_chunk: Callable[[str, TtsChunk], None],
     on_phrase_begin: Callable[[str], None] | None = None,
     on_phrase_end: Callable[[str], None] | None = None,
+    clip_source: Callable[[str], Iterator[TtsChunk] | None] | None = None,
   ) -> None:
     self._tts = tts
+    # Returns the audio of a phrase that is a recording (a song), else None.
+    self._clip_source = clip_source
     self._play_chunk = play_chunk
     self._on_phrase_begin = on_phrase_begin
     self._on_phrase_end = on_phrase_end
@@ -140,7 +143,8 @@ class PhraseTtsPipeline:
         self._mark_phrase_done()
         continue
       try:
-        for chunk in self._tts.synthesize_stream(phrase):
+        clip = self._clip_source(phrase) if self._clip_source is not None else None
+        for chunk in clip if clip is not None else self._tts.synthesize_stream(phrase):
           if self._stopped:
             self._tts.stop()
             break

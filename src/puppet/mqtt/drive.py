@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from typing import Any, Optional
 
 from puppet.core.audio.respeaker import signed_heading_error_deg
@@ -43,6 +44,8 @@ class DriveClient:
     self.invert = bool(invert)
     self._client = None
     self._error: Optional[str] = None
+    # Until when the last timed motion runs (monotonic): the motors are loud in the mic.
+    self.moving_until = 0.0
 
   def start(self) -> None:
     try:
@@ -77,7 +80,15 @@ class DriveClient:
       self._client.publish(self.cmd_topic, json.dumps(body), qos=1)
     except Exception as exc:  # noqa: BLE001
       return {"ok": False, "error": str(exc)}
+    self._note_motion(body)
     return {"ok": True, "published": body}
+
+  def _note_motion(self, body: dict[str, Any]) -> None:
+    cmd = str(body.get("cmd") or "")
+    if cmd in ("turn_left", "turn_right", "forward", "backward"):
+      self.moving_until = time.monotonic() + max(0, int(body.get("dur") or 0)) / 1000.0
+    elif cmd == "idle":
+      self.moving_until = time.monotonic()
 
   def nudge(self, cmd: str, *, dur_ms: int, speed: int | None = None) -> dict[str, Any]:
     """One-shot timed motion (preferred for play / planner ticks)."""

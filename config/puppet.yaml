@@ -64,3 +64,12 @@ stories:
   dir: brain/stories
   barge_in_hold_ms: 1000   # speech must last this long to interrupt a story
 
+# Songs sung when the child asks for one ("Sing mir ein Lied"): recordings in the
+# puppet's singing voice, made offline. Files: <dir>/songs.<de|fr|en>.json and
+# the wavs it lists, see src/puppet/songs.py. What each child has heard is kept
+# in <dir>/read_<memory_namespace>.json.
+songs:
+  enabled: true
+  dir: brain/songs
+  barge_in: false          # a child singing along does not stop the song
+

@@ -5,7 +5,7 @@ import queue
 import re
 import threading
 import time
-from typing import Callable
+from typing import Callable, Sequence
 
 from puppet.core.types import Conversation
 from puppet.llm.base import LlmBackend
@@ -38,7 +38,7 @@ class GenerationWorker:
     self._first_phrase_max_wait_s = max(0, first_phrase_max_wait_ms) / 1000.0
     self._phrase_playback = phrase_playback
     self._phrase_filter = phrase_filter
-    self._scripted: str | None = None
+    self._scripted: str | Sequence[str] | None = None
     self._phrase_clean = phrase_clean
     self._defer_tts = defer_tts
     self._lock = threading.Lock()
@@ -77,9 +77,13 @@ class GenerationWorker:
     *,
     on_token: Callable[[str], None] | None = None,
     on_done: Callable[[str, int], None] | None = None,
-    scripted: str | None = None,
+    scripted: str | Sequence[str] | None = None,
   ) -> int:
-    """Generate and speak a reply. ``scripted`` text is spoken as is, without the LLM."""
+    """Generate and speak a reply.
+
+    ``scripted`` is spoken as is, without the LLM: a text (split into
+    sentences) or the phrases themselves.
+    """
     with self._lock:
       self.stop()
       self._epoch += 1
@@ -113,11 +117,11 @@ class GenerationWorker:
   ) -> None:
     try:
       scripted = self._scripted
-      tokens = (
-        (sentence + " " for sentence in split_sentences(scripted))
-        if scripted is not None
-        else self._llm.stream_reply(conversation)
-      )
+      if scripted is None:
+        tokens = self._llm.stream_reply(conversation)
+      else:
+        phrases = split_sentences(scripted) if isinstance(scripted, str) else list(scripted)
+        tokens = (phrase + " " for phrase in phrases)
       for token in tokens:
         if self._cancel.is_set() or epoch != self._epoch:
           break

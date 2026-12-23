@@ -38,15 +38,19 @@ audio:
     # The camera settles what the voice direction only hints at (about 0.4 s per
     # picture, eyes already has the models loaded):
     #  - a person in view when the utterance starts is centred, no voice needed;
-    #  - otherwise the robot turns to the voice, looks, and if nobody is there
-    #    looks face_search_looks more times (one step further out, then one step
-    #    back toward the front). A person found is centred; if nobody is found
-    #    the robot turns back to where it stood.
+    #  - otherwise the robot turns to the voice and looks: a person there is
+    #    centred. face_search_looks adds looks to either side, face_search_return
+    #    turns back to the starting direction when nobody was found.
     face_use_vision: true
     face_search_step_deg: 45      # camera sees ±31°, so steps overlap
-    face_search_looks: 2          # 0 = only look where the voice came from
+    # Measured on the robot: the camera saw the speaker in 3 of 24 searches, so
+    # the extra looks and the turn back were mostly noise and motion, and the
+    # robot ended up facing away from a child who was there. Off until the
+    # camera finds people reliably: one look where the voice came from, then stay.
+    face_search_looks: 0          # extra looks: 2 = further out, then back toward the front
     face_search_limit_deg: 140    # never look further round than this
-    face_search_return: true      # nobody found -> back to the starting direction
+    face_search_return: false     # true = nobody found -> back to the starting direction
+    motion_noise_tail_ms: 400     # the mic is not trusted while the wheels turn, and this long after
     face_vision_max_age_s: 2.5
     face_vision_capture_timeout_s: 2.5
     face_vision_deadband_deg: 8

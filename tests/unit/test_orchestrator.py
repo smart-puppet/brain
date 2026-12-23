@@ -1463,6 +1463,7 @@ class _FakeDrive:
   invert = False
   deadband_deg = 25.0
   max_turn_deg = 60.0
+  moving_until = 0.0
 
   def __init__(self) -> None:
     self.turns: list[tuple[float, str]] = []
@@ -1830,11 +1831,25 @@ class _SearchCamera:
     return {"ok": True, "objects": []}
 
 
-def _search_orch(doa_samples: list[int], camera: _SearchCamera) -> tuple[Orchestrator, _FakeDrive]:
+def _search_orch(
+  doa_samples: list[int], camera: _SearchCamera, *, looks: int = 2, turn_back: bool = True
+) -> tuple[Orchestrator, _FakeDrive]:
   orch, drive = _face_orch(doa_samples)
   drive.max_turn_deg = 110.0
   orch._face_scene = camera  # type: ignore[assignment]
+  orch._face_search_looks = looks
+  orch._face_search_return = turn_back
   return orch, drive
+
+
+def test_by_default_one_look_at_the_voice_direction_and_the_robot_stays_there() -> None:
+  camera = _SearchCamera(person_at_look=None)
+  orch, drive = _face_orch([118, 122, 120])
+  drive.max_turn_deg = 110.0
+  orch._face_scene = camera  # type: ignore[assignment]
+  _run_search(orch)
+  assert drive.turns == [(60.0, "doa")]
+  assert camera.looks == 1
 
 
 def _run_search(orch: Orchestrator) -> None:
@@ -1943,3 +1958,63 @@ def test_face_the_speaker_is_left_to_the_play_supervisor_while_following() -> No
   orch._start_generation()
   _wait_for_generation(orch)
   assert drive.turns == []
+
+
+def _thinking_orch_with_drive() -> tuple[Orchestrator, _FakeDrive]:
+  orch, _stt, _vad = _thinking_orch(["und dann"])
+  drive = _FakeDrive()
+  orch._drive = drive  # type: ignore[assignment]
+  return orch, drive
+
+
+def test_motor_noise_is_not_the_child_talking_on() -> None:
+  # Real log: the turn toward the speaker tripped the VAD 0.17 s after the reply
+  # started, the reply was dropped and came 6 to 13 s late.
+  orch, drive = _thinking_orch_with_drive()
+  drive.moving_until = time.monotonic() + 0.9  # a 0.9 s turn is under way
+  assert orch._chassis_moving()
+  assert orch._yield_to_continuing_speech() is False
+  assert orch._reply_in_progress is True
+
+  drive.moving_until = time.monotonic() - 1.0  # at rest again: a real pause-and-continue
+  assert not orch._chassis_moving()
+  assert orch._yield_to_continuing_speech() is True
+
+
+def test_chassis_counts_as_moving_for_a_moment_after_the_wheels_stop() -> None:
+  orch, drive = _thinking_orch_with_drive()
+  drive.moving_until = time.monotonic() - 0.2
+  assert orch._chassis_moving()  # 400 ms tail
+  assert orch._barge_in_allowed() is False
+  drive.moving_until = time.monotonic() - 0.6
+  assert not orch._chassis_moving()
+
+
+def test_voice_direction_is_not_sampled_while_the_wheels_turn() -> None:
+  orch, drive = _thinking_orch_with_drive()
+  polled: list[bool] = []
+  orch._respeaker_doa.poll = lambda *, speech_active=True: polled.append(speech_active)  # type: ignore[method-assign]
+  orch._vad._speech = True
+  drive.moving_until = time.monotonic() + 1.0
+  orch._handle_audio_chunk(np.full(320, 0.09, dtype=np.float32), 16000)
+  drive.moving_until = 0.0
+  orch._handle_audio_chunk(np.full(320, 0.09, dtype=np.float32), 16000)
+  assert polled == [False, True]
+
+
+def test_drive_client_knows_how_long_the_wheels_turn() -> None:
+  from puppet.mqtt.drive import DriveClient
+
+  class _Mqtt:
+    def publish(self, *_args, **_kwargs) -> None:
+      pass
+
+  drive = DriveClient(ms_per_deg=16.0)
+  drive._client = _Mqtt()
+  before = time.monotonic()
+  drive.turn_by(45.0)
+  assert 0.6 < drive.moving_until - before < 0.85  # 45 deg at 16 ms per degree
+  drive.nudge("forward", dur_ms=500)
+  assert 0.4 < drive.moving_until - time.monotonic() <= 0.5
+  drive.idle()
+  assert drive.moving_until <= time.monotonic()
