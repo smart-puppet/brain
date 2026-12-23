@@ -6,6 +6,13 @@ puppet:
   stt_gap_ms: 140        # fallback quiet STT wait when VAD end did not finalize
   stt_tail_ms: 200       # short trailing feed after VAD end before prompt stt.finalize()
   post_reply_cooldown_ms: 180  # short acoustic tail after Piper finishes
+  # Children pause mid-sentence. A transcript that trails off (ends in a filler,
+  # "und", a comma, "...") waits this long for the rest instead of being answered.
+  incomplete_hold_ms: 900
+  # If the child goes on talking before Elmo's reply is audible, drop that reply
+  # and answer the whole sentence instead of the first half.
+  yield_to_continuing_speech: true
+  continuation_max_wait_ms: 6000   # then answer what was understood (e.g. a TV keeps talking)
   restart_on_partial: true
 
   # --- LLM → TTS phrasing ---

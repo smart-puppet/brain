@@ -301,8 +301,9 @@ def test_gap_waits_for_vad_silence() -> None:
   gated_vad._speech = False
   orch._last_stt_at = time.monotonic() - 1.0
   orch._tick_gap()
+  _wait_for_generation(orch)
 
-  assert orch._worker.active or orch.state == PipelineState.THINKING
+  assert [m.content for m in orch.conversation.messages if m.role == "user"] == ["Bonjour"]
 
 
 def test_barge_in_only_during_speaking() -> None:
@@ -1143,7 +1144,7 @@ def test_flush_stt_pre_roll_forwards_transcript_segment() -> None:
 
   stt = PreRollSegmentStt()
   orch = _with_fake_playback(
-    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts())
+    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=PassthroughVad())
   )
   orch._set_state(PipelineState.LISTENING)
   orch._stt_pre_roll.write(np.full(640, 0.05, dtype=np.float32))
@@ -1375,3 +1376,462 @@ def test_main_sigusr1_returns_restart_exit_code(monkeypatch: pytest.MonkeyPatch)
   assert rc == puppet_main.RESTART_EXIT_CODE
   assert closed == [True]
 
+
+
+class _PacingProbe(PlaybackProbe):
+  def __init__(self) -> None:
+    super().__init__()
+    self.chunks: list[int] = []
+
+  def play_int16(self, pcm: bytes) -> None:
+    self.chunks.append(len(pcm) // 2)
+
+  def flush(self) -> None:
+    pass
+
+
+def _pacing_orch(**tts_overrides: object) -> tuple[Orchestrator, _PacingProbe]:
+  cfg = _base_cfg()
+  cfg["tts"] = {**cfg["tts"], "lead_in_ms": 0, "short_phrase_lead_in_ms": 0, **tts_overrides}
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=PassthroughVad())
+  )
+  probe = _PacingProbe()
+  orch._playback = probe  # type: ignore[assignment]
+  orch._playback_warmed = True
+  orch._reply_in_progress = True
+  return orch, probe
+
+
+def test_tts_adds_pause_between_sentences_but_not_before_first_audio() -> None:
+  from puppet.tts.types import TtsChunk
+
+  orch, probe = _pacing_orch(sentence_pause_ms=250, clause_pause_ms=100)
+  voiced = np.full(2205, 0.5, dtype=np.float32)  # 100 ms with no edge silence
+
+  orch._on_tts_phrase_begin("Juhu!")
+  orch._play_tts_chunk("Juhu!", TtsChunk(samples=voiced))
+  orch._on_tts_phrase_end("Juhu!")
+  orch._on_tts_phrase_begin("Elmo mag Kuscheln,")
+  orch._play_tts_chunk("Elmo mag Kuscheln,", TtsChunk(samples=voiced))
+  orch._on_tts_phrase_end("Elmo mag Kuscheln,")
+  orch._on_tts_phrase_begin("und dann tanzen.")
+  orch._play_tts_chunk("und dann tanzen.", TtsChunk(samples=voiced))
+
+  first, after_sentence, after_clause = probe.chunks
+  assert first == 2205
+  sentence_pad_ms = (after_sentence - 2205) * 1000 / 22050
+  clause_pad_ms = (after_clause - 2205) * 1000 / 22050
+  assert 200 <= sentence_pad_ms <= 250
+  assert 60 <= clause_pad_ms <= 100
+
+
+def test_tts_pause_counts_silence_the_voice_already_has() -> None:
+  from puppet.tts.types import TtsChunk
+
+  orch, probe = _pacing_orch(sentence_pause_ms=250)
+  quiet_edges = np.concatenate(
+    [np.zeros(2205, np.float32), np.full(2205, 0.5, np.float32), np.zeros(2205, np.float32)]
+  )  # 100 ms silence on both sides
+
+  orch._on_tts_phrase_begin("Eins.")
+  orch._play_tts_chunk("Eins.", TtsChunk(samples=quiet_edges))
+  orch._on_tts_phrase_end("Eins.")
+  orch._on_tts_phrase_begin("Zwei.")
+  orch._play_tts_chunk("Zwei.", TtsChunk(samples=quiet_edges))
+
+  pad_ms = (probe.chunks[1] - quiet_edges.size) * 1000 / 22050
+  assert 0 <= pad_ms <= 55
+
+
+def test_tts_pause_is_off_by_default() -> None:
+  from puppet.tts.types import TtsChunk
+
+  orch, probe = _pacing_orch()
+  voiced = np.full(2205, 0.5, dtype=np.float32)
+  orch._on_tts_phrase_begin("Eins.")
+  orch._play_tts_chunk("Eins.", TtsChunk(samples=voiced))
+  orch._on_tts_phrase_end("Eins.")
+  orch._on_tts_phrase_begin("Zwei.")
+  orch._play_tts_chunk("Zwei.", TtsChunk(samples=voiced))
+  assert probe.chunks == [2205, 2205]
+
+
+class _FakeDrive:
+  front_deg = 60.0
+  invert = False
+  deadband_deg = 25.0
+  max_turn_deg = 60.0
+
+  def __init__(self) -> None:
+    self.turns: list[tuple[float, str]] = []
+
+  def turn_by(self, error_deg: float, *, source: str = "doa") -> dict:
+    self.turns.append((error_deg, source))
+    return {"ok": True}
+
+
+class _FakeFaceScene:
+  def __init__(self, scene: dict, age_s: float = 0.2, after_turn: dict | None = None) -> None:
+    self._scene = scene
+    self._age_s = age_s
+    self._after_turn = after_turn
+    self.captures = 0
+
+  def request_capture(self, **_kwargs) -> dict:
+    self.captures += 1
+    return {"ok": True, **(self._after_turn or {})}
+
+  def scene_age_s(self) -> float:
+    return self._age_s
+
+  def latest_scene(self) -> dict:
+    return dict(self._scene)
+
+
+def _face_orch(doa_samples: list[int]) -> tuple[Orchestrator, _FakeDrive]:
+  orch = _with_fake_playback(
+    Orchestrator(_base_cfg(), stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=PassthroughVad())
+  )
+  drive = _FakeDrive()
+  orch._drive = drive  # type: ignore[assignment]
+  orch._respeaker_doa._track = True
+  orch._respeaker_doa._utterance_samples = list(doa_samples)
+  return orch, drive
+
+
+def test_face_speaker_ignores_voice_from_behind() -> None:
+  orch, drive = _face_orch([238, 242, 240])
+  orch._maybe_face_speaker()
+  assert drive.turns == []
+  assert orch._respeaker_doa.peek_utterance_azimuth() is None  # latch consumed
+
+
+def test_face_speaker_turns_toward_front_voice() -> None:
+  orch, drive = _face_orch([108, 112, 110])
+  orch._maybe_face_speaker()
+  assert len(drive.turns) == 1
+  error, source = drive.turns[0]
+  assert source == "doa"
+  assert 45 <= error <= 55
+
+
+def test_face_speaker_prefers_person_seen_by_camera() -> None:
+  orch, drive = _face_orch([238, 242, 240])
+  orch._face_scene = _FakeFaceScene({"objects": [{"label": "person", "cx": -0.5, "dist_m": 1.4}]})
+  orch._maybe_face_speaker()
+  assert drive.turns == [(-15.5, "vision")]
+
+
+def test_face_speaker_ignores_stale_camera_scene() -> None:
+  orch, drive = _face_orch([238, 242, 240])
+  orch._face_scene = _FakeFaceScene(
+    {"objects": [{"label": "person", "cx": -0.5, "dist_m": 1.4}]}, age_s=30.0
+  )
+  orch._maybe_face_speaker()
+  assert drive.turns == []
+
+
+class _WholeUtteranceStt(FakeStt):
+  """Stand-in for WhisperStt: text only arrives from finalize()."""
+
+  is_streaming = False
+
+  def __init__(self, texts: list[str]) -> None:
+    super().__init__()
+    self._texts = list(texts)
+
+  def finalize(self) -> TranscriptSegment | None:
+    self.finalize_calls += 1
+    if not self._texts:
+      return None
+    return TranscriptSegment(text=self._texts.pop(0), is_final=True, end_of_utterance=True)
+
+
+def _hold_orch(texts: list[str], *, hold_ms: int = 900) -> tuple[Orchestrator, _WholeUtteranceStt, GatedVad]:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  cfg["puppet"]["incomplete_hold_ms"] = hold_ms
+  cfg["stt"]["language"] = "de-DE"
+  vad = GatedVad()
+  vad._speech = False
+  stt = _WholeUtteranceStt(texts)
+  orch = _with_fake_playback(Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=vad))
+  orch._set_state(PipelineState.LISTENING)
+  return orch, stt, vad
+
+
+def test_trailing_off_utterance_is_held_then_answered() -> None:
+  orch, _stt, _vad = _hold_orch(["Elmo, kannst du mir eine"], hold_ms=120)
+  orch._stt_tail_until = time.monotonic() - 0.01
+
+  orch._tick_stt_tail()
+
+  assert orch.state == PipelineState.LISTENING  # held, not answered yet
+  assert orch.conversation.draft_user == "Elmo, kannst du mir eine"
+  time.sleep(0.3)
+  orch._tick_gap()
+  _wait_for_generation(orch)
+  assert orch.conversation.messages[-2].content == "Elmo, kannst du mir eine"
+
+
+def test_child_finishing_after_a_pause_gets_one_merged_turn() -> None:
+  orch, _stt, vad = _hold_orch(["Elmo, kannst du mir eine", "Geschichte erzählen?"])
+  orch._stt_tail_until = time.monotonic() - 0.01
+  orch._tick_stt_tail()
+  assert orch.state == PipelineState.LISTENING
+
+  # The child goes on: VAD re-opens inside the hold, then closes again.
+  vad._speech = True
+  orch._speech_active = True
+  orch._incomplete_hold_until = 0.0
+  orch._tick_gap()
+  assert orch.state == PipelineState.LISTENING  # never answer while the child is talking
+  vad._speech = False
+  orch._speech_active = False
+  orch._stt_tail_until = time.monotonic() - 0.01
+  orch._tick_stt_tail()
+  _wait_for_generation(orch)
+
+  assert orch.conversation.messages[-2].content == "Elmo, kannst du mir eine Geschichte erzählen?"
+
+
+def test_complete_utterance_is_answered_without_hold() -> None:
+  orch, _stt, _vad = _hold_orch(["Wie alt bist du?"])
+  orch._stt_tail_until = time.monotonic() - 0.01
+  orch._tick_stt_tail()
+  _wait_for_generation(orch)
+  assert orch.conversation.messages[-2].content == "Wie alt bist du?"
+
+
+class _GainProbeVad(PassthroughVad):
+  def __init__(self) -> None:
+    self.input_gain = 1.0
+    self.threshold = 0.5
+    self.seen: list[float] = []
+    self.seen_thresholds: list[float] = []
+
+  def feed(self, samples: np.ndarray) -> list:
+    self.seen.append(self.input_gain)
+    self.seen_thresholds.append(self.threshold)
+    return []
+
+
+def test_vad_boost_is_withheld_while_elmo_speaks_and_just_after() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {
+    "enabled": True, "gate_stt": True, "input_gain": 4.0, "input_gain_holdoff_ms": 600,
+    "threshold": 0.2, "speaking_threshold": 0.35,
+  }
+  vad = _GainProbeVad()
+  orch = _with_fake_playback(Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=vad))
+  orch._set_state(PipelineState.LISTENING)
+  chunk = np.zeros(320, dtype=np.float32)
+
+  orch._handle_vad_events(chunk)  # idle: boosted
+  orch._tts_playback_active = True
+  orch._handle_vad_events(chunk)  # Elmo speaking: plain
+  orch._stop_tts_playback()
+  orch._handle_vad_events(chunk)  # room tail of his voice: still plain
+  orch._tts_playback_ended_at = time.monotonic() - 1.0
+  orch._handle_vad_events(chunk)  # quiet again: boosted
+
+  assert vad.seen == [4.0, 1.0, 1.0, 4.0]
+  assert vad.seen_thresholds == [0.2, 0.35, 0.35, 0.2]
+
+
+def test_end_of_turn_does_not_transcribe_leftover_audio_with_whole_utterance_stt() -> None:
+  orch, stt, _vad = _hold_orch(["leftover"])
+  orch._end_stt_turn()
+  assert stt.finalize_calls == 0
+  assert stt.reset_calls >= 1
+
+
+class _ResumeVad(GatedVad):
+  """Reports one speech start, then follows the `_speech` flag."""
+
+  def __init__(self) -> None:
+    super().__init__()
+    self._started = False
+
+  def feed(self, samples: np.ndarray) -> list[VadEvent]:
+    if self._started:
+      return []
+    self._started = True
+    self._speech = True
+    return [VadEvent(kind="start")]
+
+
+def _thinking_orch(texts: list[str]) -> tuple[Orchestrator, _WholeUtteranceStt, _ResumeVad]:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  cfg["puppet"]["yield_to_continuing_speech"] = True
+  vad = _ResumeVad()
+  stt = _WholeUtteranceStt(texts)
+  orch = _with_fake_playback(Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=vad))
+  orch.conversation.draft_user = "Elmo, kannst du mir"
+  orch._last_stt_at = time.monotonic()
+  orch._reply_in_progress = True
+  orch._set_state(PipelineState.THINKING)
+  return orch, stt, vad
+
+
+def test_speech_resuming_before_reply_is_audible_extends_the_turn() -> None:
+  orch, _stt, vad = _thinking_orch(["eine Geschichte erzählen?"])
+
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))  # speech resumes while thinking
+
+  assert orch.state == PipelineState.LISTENING
+  assert orch._reply_in_progress is False
+  assert orch.conversation.draft_user == "Elmo, kannst du mir"
+  assert orch.conversation.messages == []  # nothing committed for the half sentence
+
+  vad._speech = False
+  orch._speech_active = False
+  orch._stt_tail_until = time.monotonic() - 0.01
+  orch._tick_stt_tail()
+  _wait_for_generation(orch)
+  assert orch.conversation.messages[-2].content == "Elmo, kannst du mir eine Geschichte erzählen?"
+
+
+def test_speech_during_audible_reply_does_not_use_the_continuation_path() -> None:
+  orch, _stt, _vad = _thinking_orch(["egal"])
+  orch._tts_playback_active = True
+
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))
+
+  assert orch.state == PipelineState.THINKING
+  assert orch._reply_in_progress is True
+
+
+def test_noise_after_a_turn_still_gets_the_original_question_answered() -> None:
+  orch, _stt, vad = _thinking_orch([])  # the resumed "speech" yields no transcript
+
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))
+  assert orch.state == PipelineState.LISTENING
+  vad._speech = False
+  orch._speech_active = False
+  orch._stt_tail_until = time.monotonic() - 0.01
+  orch._tick_stt_tail()
+  _wait_for_generation(orch)
+
+  assert orch.conversation.messages[-2].content == "Elmo, kannst du mir"
+
+
+def test_vad_held_open_by_noise_is_closed_when_the_mic_is_quiet() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True, "stuck_quiet_rms": 0.005, "stuck_quiet_ms": 100}
+  vad = FakeVad()
+  stt = _WholeUtteranceStt(["Hallo Elmo!"])
+  orch = _with_fake_playback(Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=vad))
+  orch._set_state(PipelineState.LISTENING)
+  orch._speech_active = True  # detector opened on speech and never closed
+  quiet = np.full(320, 0.001, dtype=np.float32)
+  loud = np.full(320, 0.05, dtype=np.float32)
+
+  orch._last_mic_rms = 0.05
+  orch._handle_vad_events(loud)
+  assert orch._speech_active is True
+  orch._last_mic_rms = 0.001
+  orch._handle_vad_events(quiet)
+  assert orch._speech_active is True  # quiet, but not for long enough yet
+  time.sleep(0.15)
+  orch._handle_vad_events(quiet)
+
+  assert orch._speech_active is False
+  assert vad.reset_calls == 1
+  assert orch._stt_tail_until > 0  # the utterance now goes to STT
+
+
+def test_speech_resuming_after_first_llm_token_but_before_audio_extends_the_turn() -> None:
+  orch, _stt, vad = _thinking_orch(["eine Geschichte erzählen?"])
+  orch._set_state(PipelineState.SPEAKING)  # first LLM token arrived, nothing played yet
+  orch._playback_started_at = 0.0
+
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))
+
+  assert orch.state == PipelineState.LISTENING
+  assert orch._reply_in_progress is False
+
+
+def test_speech_after_reply_audio_started_is_not_a_continuation() -> None:
+  orch, _stt, _vad = _thinking_orch(["egal"])
+  orch._set_state(PipelineState.SPEAKING)
+  orch._playback_started_at = time.monotonic()  # audible earlier, now between phrases
+
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))
+
+  assert orch._reply_in_progress is True
+
+
+def test_speech_during_barge_in_probe_is_not_a_continuation() -> None:
+  orch, _stt, _vad = _thinking_orch(["egal"])
+  orch._respeaker_interrupt_active = True
+
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))
+
+  assert orch._reply_in_progress is True
+
+
+def test_pre_roll_keeps_filling_between_turns_after_a_reply_was_played() -> None:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  vad = GatedVad()
+  orch = _with_fake_playback(Orchestrator(cfg, stt=FakeStt(), llm=FakeLlm(), tts=FakeTts(), vad=vad))
+  orch._set_state(PipelineState.LISTENING)
+  orch._playback_started_at = time.monotonic() - 5.0  # an earlier reply was audible
+
+  orch._handle_audio_chunk(np.full(320, 0.01, dtype=np.float32), 16000)
+
+  assert orch._stt_pre_roll.filled == 320
+
+
+def test_reply_is_not_held_forever_by_speech_that_never_stops() -> None:
+  orch, _stt, vad = _thinking_orch([])
+  orch._continuation_max_wait_s = 0.1
+  orch._handle_vad_events(np.zeros(320, dtype=np.float32))  # background voice starts, reply on hold
+  assert orch.state == PipelineState.LISTENING
+  assert vad.is_speech  # ...and it keeps talking
+
+  orch._tick_gap()
+  assert orch.state == PipelineState.LISTENING  # still inside the bounded wait
+  time.sleep(0.15)
+  orch._tick_gap()
+  _wait_for_generation(orch)
+
+  assert orch.conversation.messages[-2].content == "Elmo, kannst du mir"
+
+
+def test_camera_centres_on_the_person_after_a_voice_guided_turn() -> None:
+  orch, drive = _face_orch([148, 152, 150])  # +90 deg: at the robot's side, out of camera view
+  drive.ms_per_deg = 0
+  scene = _FakeFaceScene({}, age_s=30.0, after_turn={"objects": [{"label": "person", "cx": 0.5, "dist_m": 1.2}]})
+  orch._face_scene = scene
+
+  def turn_by(error_deg: float, *, source: str = "doa") -> dict:
+    drive.turns.append((error_deg, source))
+    return {"ok": True, "dur": 0}
+
+  drive.turn_by = turn_by  # type: ignore[method-assign]
+  orch._maybe_face_speaker()
+  orch._face_glimpse_thread.join(timeout=2.0)
+
+  assert drive.turns[0] == (60.0, "doa")  # capped voice-guided turn
+  assert drive.turns[1] == (15.5, "vision")  # then the camera sees the person and centres
+  assert scene.captures == 1
+
+
+def test_no_correction_when_nobody_is_in_view_after_the_turn() -> None:
+  orch, drive = _face_orch([148, 152, 150])
+  scene = _FakeFaceScene({}, age_s=30.0, after_turn={"objects": []})
+  orch._face_scene = scene
+
+  def turn_by(error_deg: float, *, source: str = "doa") -> dict:
+    drive.turns.append((error_deg, source))
+    return {"ok": True, "dur": 0}
+
+  drive.turn_by = turn_by  # type: ignore[method-assign]
+  orch._maybe_face_speaker()
+  orch._face_glimpse_thread.join(timeout=2.0)
+
+  assert drive.turns == [(60.0, "doa")]

@@ -138,3 +138,28 @@ def test_stop_clears_pause_even_if_pipeline_never_ran() -> None:
   assert played.wait(timeout=1.0)
   pipeline.wait_done(timeout=2.0)
   pipeline.stop()
+
+
+def test_playback_error_does_not_leave_pipeline_busy_forever() -> None:
+  calls = {"n": 0}
+
+  def play_chunk(_phrase: str, _chunk: object) -> None:
+    calls["n"] += 1
+    if calls["n"] == 1:
+      raise OSError("sound card went away")
+
+  pipeline = PhraseTtsPipeline(
+    SlowChunkTts(),  # type: ignore[arg-type]
+    play_chunk=play_chunk,
+    on_phrase_end=lambda _phrase: None,
+  )
+  pipeline.submit("First phrase.")
+  pipeline.wait_done(timeout=2.0)
+  assert not pipeline.is_busy()
+
+  # The play thread survived and still serves the next reply.
+  pipeline.submit("Second phrase.")
+  pipeline.wait_done(timeout=2.0)
+  assert not pipeline.is_busy()
+  assert calls["n"] >= 2
+  pipeline.stop()

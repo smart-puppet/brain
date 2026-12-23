@@ -31,7 +31,11 @@ Mic-specific defaults: `config/profiles/respeaker.yaml` or `regular-mic.yaml`. T
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `threshold` | 0.25 | Speech probability to open a turn (end is threshold − 0.15) |
+| `threshold` | 0.15 | Speech probability that opens an utterance |
+| `end_threshold` | 0.10 | Probability below which it closes (default: `threshold` − 0.15) |
+| `input_gain` | 16.0 | Gain on the detector's copy of the mic (STT hears the raw signal). Silero scores quiet, far and children's speech low |
+| `speaking_threshold` | 0.35 | Start threshold, without gain, while TTS plays and for `input_gain_holdoff_ms` after |
+| `energy_assist` | on | Keeps an utterance open while the mic is clearly louder than the room (Silero drops out on children's sustained vowels), for at most `max_unconfirmed_s`. Never opens one |
 | `min_silence_duration_ms` | 450 | Silence before VAD declares speech ended |
 | `force_cpu` | true | Keep VAD on CPU (leave GPU for LLM) |
 
@@ -115,6 +119,23 @@ audio:
 ```
 
 Brain latches DoA while you speak, then publishes a one-shot `turn_left` / `turn_right` on `robot/drive/cmd` when the reply starts (needs the drive MQTT bridge running). Set `doa_invert: true` if left/right feel mirrored.
+
+The decision is made in `puppet/orchestrator/face.py`:
+
+- A **person seen by the camera** (a scene newer than `face_vision_max_age_s`) wins: the robot turns by that person's bearing, or stays put when they are centred. Scenes streamed during follow / hide-and-seek are always used; `face_use_vision: true` also requests one capture when a new utterance starts.
+- Otherwise the **voice direction** is used only inside `doa_front_sector_deg` (default ±75° of the front), needs `doa_min_samples` polls that agree (`doa_min_concentration`), and never turns more than `doa_max_turn_deg`. The array sits about 80 cm high, so a standing adult's voice arrives from above and its azimuth scatters, often behind the robot; such readings are ignored.
+
+### Turn-taking with whole-utterance STT (whisper.cpp)
+
+Whisper transcribes the whole VAD segment at once (`is_streaming = False`), so there are no partials and no `stt_tail_ms` wait. Three rules keep children's hesitant speech in one turn:
+
+- `puppet.incomplete_hold_ms`: a transcript that trails off (a lone filler, "… und", a trailing comma) waits for the rest instead of being answered.
+- `puppet.yield_to_continuing_speech`: speech that resumes while the reply is still being prepared (nothing audible yet) cancels that reply; the next transcript is appended to the same turn.
+- A reply never starts while the VAD still reports speech.
+
+`stt.language_gate` drops utterances that Whisper's language ID places in another household language: confidently from `min_speech_s` of speech, near-certainly for shorter ones down to `strict_min_speech_s`. Anything shorter always passes. Accented speech fools the audio language ID, so the second model's transcript decides when there is one: written in the persona's language the utterance is kept, written in another household language it is dropped. `stt.whisper.min_avg_logprob` drops transcripts Whisper itself scores as guesses.
+
+`stt.second_opinion` runs a second model (Cohere Transcribe 2.0 nano through transcribe.cpp, built by `scripts/build_transcribe.sh`) in its own process on the CPU. It starts on each utterance at the same moment as Whisper and its transcript is used when Whisper's mean token log-probability is below `below_logprob`.
 
 ### VAD disabled
 

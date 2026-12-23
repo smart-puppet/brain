@@ -6,7 +6,7 @@ Puppet is a **single-process, modular monolith** for low-latency voice interacti
 
 | Module | Backend | Integration |
 |--------|---------|-------------|
-| `stt/` | parakeet.cpp | pybind11 (`puppet_parakeet`) |
+| `stt/` | whisper.cpp (default) or parakeet.cpp | pybind11 (`puppet_whisper`, `puppet_parakeet`) |
 | `llm/` | llama.cpp | llama-cpp-python |
 | `tts/` | Piper | piper-tts Python API |
 | `orchestrator/` | — | State machine, turn-taking |

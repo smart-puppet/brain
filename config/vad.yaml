@@ -6,8 +6,37 @@
 vad:
   backend: silero
   model_path: models/vad/silero_vad.onnx
-  threshold: 0.35           # higher = fewer false starts on ambient/fan noise
+  # Tuned on 432 child-speech clips (near / far / background speech): start 0.15
+  # with a x16 detector gain opens on 99.8% of them (0.35 without gain: 82%).
+  threshold: 0.15           # speech probability that opens an utterance
+  end_threshold: 0.10       # ...and below which it closes (after min_silence_duration_ms)
+  # Silero scores quiet, far and high-pitched (children's) speech low. The gain
+  # applies to the detector's copy of the mic only (STT hears the raw signal).
+  input_gain: 16.0
+  # While Elmo speaks, and for input_gain_holdoff_ms afterwards, the detector
+  # runs without gain at speaking_threshold so his own voice does not open a turn.
+  speaking_threshold: 0.35
+  input_gain_holdoff_ms: 600
   min_silence_duration_ms: 450
+  # Silero often loses a child's sustained vowel ("Jaaa!") and would close the
+  # utterance in the middle of the word. While the mic is still clearly louder
+  # than the room, the utterance therefore stays open, for at most
+  # max_unconfirmed_s after Silero last agreed. A noise that starts right as the
+  # child stops can delay the end of the turn by up to max_unconfirmed_s.
+  energy_assist:
+    enabled: true
+    min_rms: 0.006
+    floor_ratio: 4.0
+    reopen_s: 0.0
+    max_unconfirmed_s: 1.5
+    # A sustained loud sound for which Silero shows at least this probability
+    # opens an utterance anyway (some child voices never reach `threshold`).
+    # Whisper then decides whether it was speech.
+    open_prob: 0.07
+  # Safety net: if the detector stays open while the raw mic is this quiet for
+  # this long (steady noise holding it open), the utterance is closed anyway.
+  stuck_quiet_rms: 0.003
+  stuck_quiet_ms: 900
   speech_pad_ms: 30
-  pre_roll_ms: 400               # audio kept while STT is gated; flushed on START
+  pre_roll_ms: 700               # audio kept while STT is gated; flushed on START (weak onsets open the VAD late)
   force_cpu: true

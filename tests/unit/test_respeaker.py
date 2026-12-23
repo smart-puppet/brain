@@ -123,3 +123,25 @@ def test_drive_face_azimuth_skips_near_front() -> None:
   result = client.face_azimuth(50)
   assert result.get("skipped")
   assert published == []
+
+
+def _doa_with_samples(samples: list[int], stale: int | None):
+  from puppet.core.audio.respeaker import RespeakerDoaMonitor
+
+  doa = RespeakerDoaMonitor({"audio": {"respeaker": {}}})
+  doa._utterance_samples = list(samples)
+  doa._stale_azimuth = stale
+  return doa
+
+
+def test_doa_drops_the_previous_sounds_direction_from_the_start_of_an_utterance() -> None:
+  # Real log: 31 deg was left over from the sound before; the speaker was at ~326 deg.
+  assert _doa_with_samples([31, 31, 327, 325], stale=31).take_utterance_samples() == [327, 325]
+
+
+def test_doa_keeps_the_direction_when_it_never_changed() -> None:
+  assert _doa_with_samples([31, 31, 31], stale=31).take_utterance_samples() == [31, 31, 31]
+
+
+def test_doa_keeps_a_later_return_to_the_old_direction() -> None:
+  assert _doa_with_samples([31, 90, 31], stale=31).take_utterance_samples() == [90, 31]

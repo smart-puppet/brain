@@ -110,25 +110,13 @@ class DriveClient:
       return {"ok": False, "error": str(exc)}
     return {"ok": True, "estop": True}
 
-  def face_azimuth(self, azimuth_deg: float) -> dict[str, Any]:
-    """Turn left/right so chassis front aligns with the given DoA azimuth."""
-    error = signed_heading_error_deg(azimuth_deg, front_deg=self.front_deg)
-    if self.invert:
-      error = -error
-    abs_err = abs(error)
-    if abs_err < self.deadband_deg:
-      logger.info(
-        "DoA face skip (within deadband): az=%s° front=%s° err=%+.0f°",
-        int(azimuth_deg) % 360,
-        int(self.front_deg),
-        error,
-      )
-      return {"ok": True, "skipped": True, "error_deg": error, "azimuth_deg": int(azimuth_deg) % 360}
-
-    turn_deg = min(abs_err, self.max_turn_deg)
+  def turn_by(self, error_deg: float, *, source: str = "doa") -> dict[str, Any]:
+    """One-shot turn by a signed angle (positive = right), capped at max_turn_deg."""
+    turn_deg = min(abs(float(error_deg)), self.max_turn_deg)
+    if turn_deg <= 0:
+      return {"ok": True, "skipped": True, "error_deg": float(error_deg)}
     dur_ms = max(80, int(round(turn_deg * self.ms_per_deg)))
-    # Positive error → speaker on the right → turn right
-    cmd = "turn_right" if error > 0 else "turn_left"
+    cmd = "turn_right" if error_deg > 0 else "turn_left"
     body = {
       "cmd": cmd,
       "speed": self.turn_speed,
@@ -137,23 +125,25 @@ class DriveClient:
     }
     result = self.publish_cmd(body)
     if result.get("ok"):
+      logger.info("Face turn (%s) err=%+.0f° → %s dur=%sms", source, error_deg, cmd, dur_ms)
+    else:
+      logger.warning("Face turn failed: %s", result.get("error"))
+    result.update({"error_deg": float(error_deg), "turn_deg": turn_deg, "cmd": cmd, "dur": dur_ms})
+    return result
+
+  def face_azimuth(self, azimuth_deg: float) -> dict[str, Any]:
+    """Turn left/right so chassis front aligns with the given DoA azimuth."""
+    error = signed_heading_error_deg(azimuth_deg, front_deg=self.front_deg)
+    if self.invert:
+      error = -error
+    if abs(error) < self.deadband_deg:
       logger.info(
-        "DoA face az=%s° front=%s° err=%+.0f° → %s dur=%sms",
+        "DoA face skip (within deadband): az=%s° front=%s° err=%+.0f°",
         int(azimuth_deg) % 360,
         int(self.front_deg),
         error,
-        cmd,
-        dur_ms,
       )
-    else:
-      logger.warning("DoA face turn failed: %s", result.get("error"))
-    result.update(
-      {
-        "azimuth_deg": int(azimuth_deg) % 360,
-        "error_deg": error,
-        "turn_deg": turn_deg,
-        "cmd": cmd,
-        "dur": dur_ms,
-      }
-    )
+      return {"ok": True, "skipped": True, "error_deg": error, "azimuth_deg": int(azimuth_deg) % 360}
+    result = self.turn_by(error)
+    result["azimuth_deg"] = int(azimuth_deg) % 360
     return result

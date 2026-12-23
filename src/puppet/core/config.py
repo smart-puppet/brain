@@ -336,6 +336,9 @@ def apply_language_profile(config: dict[str, Any]) -> dict[str, Any]:
     config["tts"]["model_path"] = profile["tts_model_path"]
   if "tts_config_path" in profile:
     config["tts"]["config_path"] = profile["tts_config_path"]
+  for key in ("speed", "noise_w", "noise_scale", "sentence_pause_ms", "clause_pause_ms"):
+    if f"tts_{key}" in profile:
+      config["tts"][key] = float(profile[f"tts_{key}"])
   if "system_prompt" in profile:
     config["llm"]["system_prompt"] = profile["system_prompt"].strip()
   if "memory_enabled" in profile:

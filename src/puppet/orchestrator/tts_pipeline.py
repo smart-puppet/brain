@@ -161,18 +161,27 @@ class PhraseTtsPipeline:
         if not paused or stopped:
           break
         time.sleep(0.01)
+      # A playback error must not kill this thread: the phrase would never be
+      # marked done and the pipeline would wait in SPEAKING until a restart.
       if chunk is _PHRASE_END:
-        if not self._stopped and self._on_phrase_end is not None:
-          self._on_phrase_end(phrase)
-        self._mark_phrase_done()
+        try:
+          if not self._stopped and self._on_phrase_end is not None:
+            self._on_phrase_end(phrase)
+        except Exception:
+          logger.exception("TTS phrase-end handling failed for phrase: %r", phrase)
+        finally:
+          self._mark_phrase_done()
         continue
       if self._stopped:
         continue
-      if phrase != self._play_phrase:
-        self._play_phrase = phrase
-        if self._on_phrase_begin is not None:
-          self._on_phrase_begin(phrase)
-      self._play_chunk(phrase, chunk)
+      try:
+        if phrase != self._play_phrase:
+          self._play_phrase = phrase
+          if self._on_phrase_begin is not None:
+            self._on_phrase_begin(phrase)
+        self._play_chunk(phrase, chunk)
+      except Exception:
+        logger.exception("TTS playback failed for phrase: %r", phrase)
 
   def _mark_phrase_done(self) -> None:
     with self._inflight_cond:

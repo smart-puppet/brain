@@ -117,3 +117,63 @@ def test_pick_respeaker_pulse_name() -> None:
   )
   assert pick_respeaker_pulse_name(short).endswith("analog-stereo")
   assert "reSpeaker" in pick_respeaker_pulse_name(short)
+
+
+def _fake_pactl(state: dict, calls: list):
+  sources = (
+    "6\talsa_output.usb-Seeed_Studio_reSpeaker_XVF3800-00.analog-stereo.monitor\tmodule-alsa-card.c\n"
+    "7\talsa_input.usb-Seeed_Studio_reSpeaker_XVF3800-00.analog-stereo\tmodule-alsa-card.c\n"
+  )
+
+  def _pactl(*args: str) -> str:
+    calls.append(args)
+    if args[:3] == ("list", "sources", "short"):
+      return sources
+    if args[0] == "get-source-volume":
+      return f"Volume: front-left: 0 / {state['percent']}% / -inf dB,   front-right: 0 / {state['percent']}% / -inf dB"
+    if args[0] == "get-source-mute":
+      return "Mute: yes" if state["muted"] else "Mute: no"
+    if args[0] == "set-source-volume":
+      state["percent"] = int(args[2].rstrip("%"))
+    if args[0] == "set-source-mute":
+      state["muted"] = args[2] == "1"
+    return ""
+
+  return _pactl
+
+
+def test_mic_volume_floor_restores_zeroed_mic(monkeypatch) -> None:
+  from puppet.core.audio import alsa_latency
+
+  state = {"percent": 0, "muted": False}
+  calls: list = []
+  monkeypatch.setattr(alsa_latency, "_pactl", _fake_pactl(state, calls))
+
+  assert alsa_latency.ensure_mic_volume_floor({"mic_volume_floor_percent": 30}) == 100
+  assert state == {"percent": 100, "muted": False}
+  # The capture source is targeted, never the speaker monitor.
+  assert all(".monitor" not in " ".join(call) for call in calls if call[0].startswith("set-"))
+
+
+def test_mic_volume_floor_leaves_healthy_mic_alone(monkeypatch) -> None:
+  from puppet.core.audio import alsa_latency
+
+  state = {"percent": 85, "muted": False}
+  calls: list = []
+  monkeypatch.setattr(alsa_latency, "_pactl", _fake_pactl(state, calls))
+
+  assert alsa_latency.ensure_mic_volume_floor({"mic_volume_floor_percent": 30}) == 85
+  assert not any(call[0].startswith("set-") for call in calls)
+
+
+def test_mic_volume_floor_unmutes_and_can_be_disabled(monkeypatch) -> None:
+  from puppet.core.audio import alsa_latency
+
+  state = {"percent": 90, "muted": True}
+  calls: list = []
+  monkeypatch.setattr(alsa_latency, "_pactl", _fake_pactl(state, calls))
+
+  assert alsa_latency.ensure_mic_volume_floor({}) is None  # default: a muted mic stays muted
+  assert state["muted"] is True
+  assert alsa_latency.ensure_mic_volume_floor({"mic_volume_floor_percent": 30}) == 100
+  assert state["muted"] is False

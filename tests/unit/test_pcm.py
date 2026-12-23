@@ -1,6 +1,7 @@
 import numpy as np
 
 from puppet.core.audio.pcm import (
+  edge_silence_ms,
   StreamingSpeechGain,
   condition_tts_chunk,
   int16_mono_to_device,
@@ -83,3 +84,14 @@ def test_streaming_speech_gain_boosts_quiet_speech_and_keeps_silence_calm() -> N
   agc.reset()
   assert agc.gain == 1.0
   assert agc.peak_input_rms == 0.0
+
+
+def test_edge_silence_ms_measures_leading_and_trailing_quiet() -> None:
+  sr = 16000
+  tone = np.full(sr // 10, 0.5, dtype=np.float32)
+  padded = np.concatenate([np.zeros(sr // 20, np.float32), tone, np.zeros(sr // 50, np.float32)])
+  lead, trail = edge_silence_ms(padded, sr)
+  assert abs(lead - 50.0) < 1.0
+  assert abs(trail - 20.0) < 1.0
+  assert edge_silence_ms(tone, sr) == (0.0, 0.0)
+  assert edge_silence_ms(np.zeros(0, np.float32), sr) == (0.0, 0.0)

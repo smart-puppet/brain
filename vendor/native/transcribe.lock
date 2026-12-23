@@ -1,0 +1,4 @@
+# Pinned native dependency: transcribe.cpp (optional second-opinion STT model)
+# https://github.com/handy-computer/transcribe.cpp
+TRANSCRIBE_CPP_REPO=https://github.com/handy-computer/transcribe.cpp.git
+TRANSCRIBE_CPP_COMMIT=fcdf11ce393741db1bf7a84c9d3b6d74c6684866

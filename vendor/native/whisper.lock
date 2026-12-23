@@ -1,0 +1,5 @@
+# Pinned native dependency: whisper.cpp
+# https://github.com/ggml-org/whisper.cpp
+WHISPER_CPP_REPO=https://github.com/ggml-org/whisper.cpp.git
+WHISPER_CPP_COMMIT=c331e9ca30b539cb5104150cabd654b6d6cd011c
+WHISPER_CPP_COMMIT_DATE=2026-12-22

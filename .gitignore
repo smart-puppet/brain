@@ -9,6 +9,8 @@ build/
 venv/
 vendor/native/parakeet.cpp/
 vendor/native/prism-llama.cpp/
+vendor/native/whisper.cpp/
+vendor/native/transcribe.cpp/
 vendor/native/llama-binding.lock
 vendor/llama-cpp-python/
 .pytest_cache/

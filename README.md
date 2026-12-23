@@ -20,8 +20,9 @@ pip install -e ".[dev]"
 
 ./scripts/download_models.sh
 
-# Build parakeet.cpp bindings (clones source to vendor/native/ on first run)
-./scripts/build_parakeet.sh
+# Build the STT binding (clones source to vendor/native/ on first run)
+./scripts/build_whisper.sh     # default backend: whisper.cpp, whole-utterance
+# ./scripts/build_parakeet.sh  # stt.backend: parakeet (streaming Nemotron)
 
 # LLM: build llama-cpp-python — WARNING: scripts overwrite each other in .venv (see docs/deployment.md)
 # ./scripts/build_llama.sh          # upstream ggml-org/llama.cpp (Gemma, Q4, etc.)

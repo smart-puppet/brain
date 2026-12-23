@@ -67,12 +67,12 @@ def test_numbered_overlay_de_2_is_selectable(tmp_path: Path) -> None:
     "label: Deutsch\nstt_language: de-DE\nsystem_prompt: Kace\n"
   )
   (overlay / "de_2.yaml").write_text(
-    "label: Deutsch Maelie\nstt_language: de-DE\nsystem_prompt: Maelie\n"
+    "label: Deutsch Mia\nstt_language: de-DE\nsystem_prompt: Mia\n"
   )
   (config_dir / "language.active").write_text("de_2\n")
   cfg = load_config(config_dir)
   assert cfg["language"]["active"] == "de_2"
-  assert cfg["llm"]["system_prompt"] == "Maelie"
+  assert cfg["llm"]["system_prompt"] == "Mia"
   ids = [p["id"] for p in list_language_profiles(config_dir)]
   assert ids == ["de_1", "de_2"]
   assert list_language_profiles(config_dir)[1]["overlay"] is True
@@ -205,6 +205,8 @@ def test_apply_language_profile_direct() -> None:
         "de": {
           "stt_language": "de",
           "tts_model_path": "models/tts/de.onnx",
+          "tts_speed": 0.75,
+          "tts_noise_w": 0.5,
           "system_prompt": "  Deutsch  \n",
         },
       },
@@ -212,6 +214,8 @@ def test_apply_language_profile_direct() -> None:
   }
   apply_language_profile(cfg)
   assert cfg["stt"]["language"] == "de"
+  assert cfg["tts"]["speed"] == 0.75
+  assert cfg["tts"]["noise_w"] == 0.5
   assert cfg["llm"]["system_prompt"] == "Deutsch"
   assert cfg["language"]["active"] == "de_1"
 

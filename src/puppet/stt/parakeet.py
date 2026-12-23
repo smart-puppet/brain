@@ -46,6 +46,8 @@ def strip_lang_tags(text: str) -> str:
 class ParakeetStt(SttBackend):
   """STT via parakeet.cpp pybind11 binding."""
 
+  is_streaming: bool = True
+
   def __init__(
     self,
     model_path: str,
@@ -236,6 +238,46 @@ class ParakeetStt(SttBackend):
 def create_stt(config: dict[str, Any]) -> SttBackend:
   stt_cfg = config.get("stt", {})
   backend = stt_cfg.get("backend", "parakeet")
+  if backend == "whisper":
+    from puppet.stt.second_opinion import create_second_opinion
+    from puppet.stt.whisper import WhisperStt
+
+    whisper_cfg = stt_cfg.get("whisper") or {}
+    if not isinstance(whisper_cfg, dict):
+      whisper_cfg = {}
+    gate_cfg = stt_cfg.get("language_gate") or {}
+    if not isinstance(gate_cfg, dict):
+      gate_cfg = {}
+    stt = WhisperStt(
+      model_path=stt_cfg["model_path"],
+      language=stt_cfg.get("language", "en-US"),
+      initial_prompt=whisper_cfg.get("initial_prompt"),
+      use_gpu=bool(whisper_cfg.get("use_gpu", True)),
+      flash_attn=bool(whisper_cfg.get("flash_attn", True)),
+      n_threads=int(stt_cfg.get("n_threads", 4)),
+      no_speech_thold=float(whisper_cfg.get("no_speech_thold", 0.6)),
+      logprob_thold=float(whisper_cfg.get("logprob_thold", -1.0)),
+      min_audio_ms=int(whisper_cfg.get("min_audio_ms", 180)),
+      min_rms=float(whisper_cfg.get("min_rms", 0.004)),
+      min_loud_ms=float(whisper_cfg.get("min_loud_ms", 120)),
+      max_utterance_s=float(whisper_cfg.get("max_utterance_s", 20.0)),
+      gate_languages=gate_cfg.get("languages") if gate_cfg.get("enabled", False) else None,
+      gate_min_other_prob=float(gate_cfg.get("min_other_prob", 0.80)),
+      gate_max_active_prob=float(gate_cfg.get("max_active_prob", 0.10)),
+      gate_min_speech_s=float(gate_cfg.get("min_speech_s", 1.6)),
+      gate_strict_min_speech_s=gate_cfg.get("strict_min_speech_s"),
+      gate_strict_min_other_prob=float(gate_cfg.get("strict_min_other_prob", 0.95)),
+      gate_strict_max_active_prob=float(gate_cfg.get("strict_max_active_prob", 0.02)),
+      gate_unsure_logprob=gate_cfg.get("unsure_logprob") if gate_cfg.get("enabled", False) else None,
+      gate_unsure_max_active_prob=float(gate_cfg.get("unsure_max_active_prob", 0.05)),
+      second_opinion=create_second_opinion(stt_cfg),
+      min_avg_logprob=whisper_cfg.get("min_avg_logprob"),
+      dump_dir=stt_cfg.get("dump_dir"),
+    )
+    if stt_cfg.get("warmup", True):
+      stt.warmup(duration_ms=int(stt_cfg.get("warmup_ms", 1000)))
+    return stt
+
   if backend != "parakeet":
     raise ValueError(f"Unsupported STT backend: {backend}")
 

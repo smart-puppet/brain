@@ -12,3 +12,8 @@ tts:
   lead_in_ms: 0
   short_phrase_max_words: 2
   short_phrase_lead_in_ms: 0
+  # Minimum gap between consecutive sentences / clauses of one reply. Voices
+  # trained on tightly trimmed clips emit no edge silence and sound rushed
+  # without it. Never applied before the first audio of a reply.
+  sentence_pause_ms: 250
+  clause_pause_ms: 110

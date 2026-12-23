@@ -379,6 +379,8 @@ class RespeakerDoaMonitor:
     self._usb_dev: object | None = None
     self._active_product_id: int | None = None
     self._utterance_samples: list[int] = []
+    self._utterance_started_at = float("-inf")
+    self._stale_azimuth: int | None = None
     self._last_reading: DoaReading | None = None
     self._last_azimuth: int | None = None
 
@@ -410,7 +412,10 @@ class RespeakerDoaMonitor:
     self._active_product_id = None
 
   def clear_utterance(self) -> None:
+    """A new utterance starts now."""
     self._utterance_samples.clear()
+    self._utterance_started_at = time.monotonic()
+    self._stale_azimuth = None
 
   def take_utterance_azimuth(self) -> int | None:
     """Median DoA for the current utterance, then clear the latch."""
@@ -420,6 +425,24 @@ class RespeakerDoaMonitor:
 
   def peek_utterance_azimuth(self) -> int | None:
     return _circular_median_deg(self._utterance_samples)
+
+  def take_utterance_samples(self) -> list[int]:
+    """DoA samples for the current utterance, then clear the latch.
+
+    The array keeps reporting the direction of the previous sound until it has
+    heard enough of the new one (often over a second). Those leading repeats of
+    the pre-utterance value are dropped, unless the direction never changed.
+    """
+    samples = list(self._utterance_samples)
+    self._utterance_samples.clear()
+    stale = self._stale_azimuth
+    if stale is not None:
+      fresh = samples
+      while fresh and fresh[0] == stale:
+        fresh = fresh[1:]
+      if fresh:
+        return fresh
+    return samples
 
   def _ensure_usb(self) -> bool:
     if self._usb_dev is not None:
@@ -461,6 +484,8 @@ class RespeakerDoaMonitor:
     if reading.speech_detected or not self._prefer_speech_flag:
       az = int(reading.azimuth_deg) % 360
       self._last_azimuth = az
+      if not self._utterance_samples and now - self._utterance_started_at < 0.3:
+        self._stale_azimuth = az  # read as the utterance began: still the previous sound
       self._utterance_samples.append(az)
       # Cap memory for long utterances
       if len(self._utterance_samples) > 40:

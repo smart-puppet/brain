@@ -484,6 +484,7 @@ class AudioPlayback:
     device_rate: int | None = None,
     frames_per_buffer: int = 512,
     write_chunk_frames: int = 256,
+    target_latency_ms: int | None = None,
     on_samples_committed: Callable[[], None] | None = None,
   ) -> None:
     self.sample_rate = sample_rate
@@ -510,7 +511,11 @@ class AudioPlayback:
       _try_open_pulse_simple(
         rate=self._device_rate,
         channels=self.channels,
-        target_latency_ms=max(20, int(round(self._frames_per_buffer * 1000.0 / max(1, self._device_rate) * 2))),
+        target_latency_ms=(
+          max(20, int(target_latency_ms))
+          if target_latency_ms
+          else max(20, int(round(self._frames_per_buffer * 1000.0 / max(1, self._device_rate) * 2)))
+        ),
       )
       if device_index is None
       else None

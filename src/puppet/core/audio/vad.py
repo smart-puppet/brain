@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import logging
 from pathlib import Path
 import threading
 from typing import Any, Literal
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 VadEventKind = Literal["start", "end"]
 
@@ -147,11 +150,14 @@ class _StreamingVadIterator:
     sampling_rate: int,
     min_silence_duration_ms: int,
     speech_pad_ms: int,
+    end_threshold: float | None = None,
   ) -> None:
     if sampling_rate not in (8000, 16000):
       raise ValueError("VAD supports 8000 or 16000 Hz sample rates")
     self._model = model
     self._threshold = threshold
+    # Speech ends below this; by default 0.15 under the start threshold (Silero's hysteresis).
+    self._end_threshold = end_threshold
     self._sampling_rate = sampling_rate
     self._min_silence_samples = sampling_rate * min_silence_duration_ms / 1000
     self._speech_pad_samples = sampling_rate * speech_pad_ms / 1000
@@ -180,16 +186,110 @@ class _StreamingVadIterator:
       self.triggered = True
       return VadEvent(kind="start")
 
-    if speech_prob < self._threshold - 0.15 and self.triggered:
+    end_threshold = (
+      self._end_threshold if self._end_threshold is not None else self._threshold - 0.15
+    )
+    if speech_prob < min(end_threshold, self._threshold) and self.triggered:
       if not self._temp_end:
         self._temp_end = self._current_sample
       if self._current_sample - self._temp_end < self._min_silence_samples:
         return None
       self._temp_end = 0
       self.triggered = False
+      # The recurrent state left by one voice makes the model score the next
+      # speaker far lower (a child after an adult: 0.95 fresh, 0.3 carried over).
+      self._model.reset_states()
       return VadEvent(kind="end")
 
     return None
+
+
+class _EnergyAssist:
+  """Loudness as a second witness once the speech model has confirmed a talker.
+
+  Silero occasionally scores a child's whole sentence near zero after catching
+  only its first word. Loudness alone never starts an utterance from cold (toys,
+  music), but for a few seconds after confirmed speech it keeps the utterance
+  open and may re-open it.
+  """
+
+  def __init__(
+    self,
+    window_s: float,
+    *,
+    min_rms: float = 0.006,
+    floor_ratio: float = 4.0,
+    onset_ms: float = 200.0,
+    hang_ms: float = 450.0,
+    reopen_s: float = 3.0,
+    max_unconfirmed_s: float = 4.0,
+    open_prob: float | None = None,
+  ) -> None:
+    self._dt = window_s
+    # A sustained loud sound opens an utterance on weak evidence from the speech
+    # model (None = never): some children's voices never reach its threshold.
+    self._open_prob = None if open_prob is None else float(open_prob)
+    self._min_rms = float(min_rms)
+    self._floor_ratio = float(floor_ratio)
+    self._onset_windows = max(2, int(round(onset_ms / 1000.0 / window_s)) + 2)
+    self._onset_needed = max(2, int(round(onset_ms / 1000.0 / window_s)))
+    self._hang_s = hang_ms / 1000.0
+    self._reopen_s = float(reopen_s)
+    self._max_unconfirmed_s = float(max_unconfirmed_s)
+    self._floor: float | None = None
+    self.reset()
+
+  def reset(self) -> None:
+    self._t = 0.0
+    self._recent: list[bool] = []
+    self._recent_prob: list[float] = []
+    self._last_loud_t = float("-inf")
+    self._last_confirmed_t = float("-inf")
+    self.open = False
+    # Diagnostics: a loud sound the detector never opened on, as (seconds, peak rms, max prob).
+    self.unheard: tuple[float, float, float] | None = None
+    self._run = [0, 0.0, 0.0]
+
+  def step(self, raw_window: np.ndarray, confirmed: bool, enabled: bool, prob: float = 0.0) -> bool:
+    """Advance one window. ``confirmed`` is the speech model's own open/closed state."""
+    self._t += self._dt
+    rms = float(np.sqrt(np.mean(np.square(raw_window, dtype=np.float64))))
+    # Noise floor: follows quiet instantly, creeps up slowly (doubles in about 7 s).
+    floor = rms if self._floor is None else min(rms, self._floor * 1.003)
+    self._floor = min(max(floor, 1e-4), 0.01)
+    loud = rms >= max(self._floor_ratio * self._floor, self._min_rms)
+    if loud:
+      self._last_loud_t = self._t
+    self._recent = (self._recent + [loud])[-self._onset_windows :]
+    self._recent_prob = (self._recent_prob + [prob])[-self._onset_windows :]
+    if confirmed:
+      self._last_confirmed_t = self._t
+    since_confirmed = self._t - self._last_confirmed_t
+    if confirmed or not enabled:
+      self.open = confirmed
+    elif self.open:
+      self.open = (
+        self._t - self._last_loud_t <= self._hang_s and since_confirmed <= self._max_unconfirmed_s
+      )
+    elif sum(self._recent) >= self._onset_needed:
+      if since_confirmed <= self._reopen_s:
+        self.open = True
+      elif self._open_prob is not None and max(self._recent_prob) >= self._open_prob:
+        self.open = True
+        self._last_confirmed_t = self._t  # held from here for at most max_unconfirmed_s
+    self._track_unheard(loud and enabled, rms, prob)
+    return self.open
+
+  def _track_unheard(self, loud: bool, rms: float, prob: float) -> None:
+    run = self._run
+    if self.open:
+      run[:] = [0, 0.0, 0.0]
+    elif loud:
+      run[:] = [run[0] + 1, max(run[1], rms), max(run[2], prob)]
+    elif self._t - self._last_loud_t > 0.2:
+      if run[0] * self._dt >= 0.3:
+        self.unheard = (run[0] * self._dt, run[1], run[2])
+      run[:] = [0, 0.0, 0.0]
 
 
 class SileroVad(VoiceActivityDetector):
@@ -204,7 +304,13 @@ class SileroVad(VoiceActivityDetector):
     min_silence_duration_ms: int = 300,
     speech_pad_ms: int = 30,
     force_cpu: bool = True,
+    input_gain: float = 1.0,
+    end_threshold: float | None = None,
+    energy_assist: dict[str, Any] | None = None,
   ) -> None:
+    # Silero scores quiet and high-pitched (children's) speech low. Gain is
+    # applied to the detector's copy of the audio only; STT gets the raw signal.
+    self.input_gain = max(0.0, float(input_gain))
     path = Path(model_path)
     if not path.is_file():
       raise FileNotFoundError(
@@ -218,9 +324,18 @@ class SileroVad(VoiceActivityDetector):
       sampling_rate=sample_rate,
       min_silence_duration_ms=min_silence_duration_ms,
       speech_pad_ms=speech_pad_ms,
+      end_threshold=end_threshold,
     )
     self._pending = np.zeros(0, dtype=np.float32)
     self._lock = threading.Lock()
+    assist_cfg = dict(energy_assist or {})
+    self._assist: _EnergyAssist | None = None
+    if assist_cfg.pop("enabled", False):
+      self._assist = _EnergyAssist(
+        self._window / sample_rate, hang_ms=float(min_silence_duration_ms), **assist_cfg
+      )
+    # Switched off by the pipeline while the robot's own voice is in the room.
+    self.energy_assist = True
 
   def feed(self, samples: np.ndarray) -> list[VadEvent]:
     if samples.size == 0:
@@ -229,16 +344,43 @@ class SileroVad(VoiceActivityDetector):
       self._pending = np.concatenate((self._pending, samples.astype(np.float32, copy=False)))
       events: list[VadEvent] = []
       while self._pending.size >= self._window:
-        window = self._pending[: self._window]
+        raw = self._pending[: self._window]
         self._pending = self._pending[self._window :]
+        window = raw if self.input_gain == 1.0 else np.clip(raw * self.input_gain, -1.0, 1.0)
         event = self._iterator.process(window)
-        if event:
-          events.append(event)
+        if self._assist is None:
+          if event:
+            events.append(event)
+          continue
+        was_open = self._assist.open
+        now_open = self._assist.step(
+          raw, self._iterator.triggered, self.energy_assist, self.last_prob
+        )
+        if now_open != was_open:
+          events.append(VadEvent(kind="start" if now_open else "end"))
+        if self._assist.unheard is not None:
+          seconds, peak, prob = self._assist.unheard
+          self._assist.unheard = None
+          # Speech the model did not recognise shows up here: tune vad.threshold with these.
+          logger.info(
+            "Loud sound not taken for speech: %.1fs, rms up to %.4f, speech probability max %.2f",
+            seconds,
+            peak,
+            prob,
+          )
       return events
 
   @property
+  def threshold(self) -> float:
+    return float(self._iterator._threshold)
+
+  @threshold.setter
+  def threshold(self, value: float) -> None:
+    self._iterator._threshold = float(value)
+
+  @property
   def is_speech(self) -> bool:
-    return self._iterator.triggered
+    return self._assist.open if self._assist is not None else self._iterator.triggered
 
   @property
   def last_prob(self) -> float:
@@ -248,6 +390,8 @@ class SileroVad(VoiceActivityDetector):
     with self._lock:
       self._pending = np.zeros(0, dtype=np.float32)
       self._iterator.reset_states()
+      if self._assist is not None:
+        self._assist.reset()
 
 
 def create_vad(config: dict[str, Any]) -> VoiceActivityDetector:
@@ -268,4 +412,9 @@ def create_vad(config: dict[str, Any]) -> VoiceActivityDetector:
     min_silence_duration_ms=int(vad_cfg.get("min_silence_duration_ms", 300)),
     speech_pad_ms=int(vad_cfg.get("speech_pad_ms", 30)),
     force_cpu=bool(vad_cfg.get("force_cpu", True)),
+    input_gain=float(vad_cfg.get("input_gain", 1.0)),
+    end_threshold=(
+      float(vad_cfg["end_threshold"]) if vad_cfg.get("end_threshold") is not None else None
+    ),
+    energy_assist=vad_cfg.get("energy_assist"),
   )

@@ -14,17 +14,24 @@ from puppet.core.audio.capture import (
   AudioPlayback,
 )
 from puppet.core.audio.buffer import RingBuffer
-from puppet.core.audio.pcm import condition_tts_chunk, prepend_lead_in_silence, rms_energy
+from puppet.core.audio.pcm import (
+  condition_tts_chunk,
+  edge_silence_ms,
+  prepend_lead_in_silence,
+  rms_energy,
+)
 from puppet.core.audio.vad import VoiceActivityDetector, create_vad
 from puppet.core.audio.respeaker import RespeakerDoaMonitor, maybe_reset_respeaker_on_start
-from puppet.core.audio.alsa_latency import configure_low_latency_alsa_output
+from puppet.core.audio.alsa_latency import configure_low_latency_alsa_output, ensure_mic_volume_floor
 from puppet.core.config import get_ready_listen_prompt, language_locale
 from puppet.core.events import EventBus
 from puppet.core.types import Conversation, PipelineState, TranscriptSegment
 from puppet.llm.base import LlmBackend
 from puppet.llm import create_llm
+from puppet.orchestrator.face import doa_estimate, person_bearing_deg, plan_face_turn
 from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
+from puppet.orchestrator.turns import looks_incomplete
 from puppet.llm.perf import format_llama_perf, format_llama_perf_cli
 from puppet.orchestrator.latency import TurnLatencyTracker, format_turn_latency_line
 from puppet.orchestrator.trace import PipelineTracer
@@ -170,10 +177,26 @@ class Orchestrator:
     self._min_first_phrase_chars = int(puppet_cfg.get("min_first_phrase_chars", puppet_cfg.get("min_phrase_chars", 8)))
     self._first_phrase_max_wait_ms = int(puppet_cfg.get("first_phrase_max_wait_ms", 0))
     self._min_user_chars = int(puppet_cfg.get("min_user_chars", 3))
+    self._stt_is_streaming = bool(getattr(self.stt, "is_streaming", True))
     self._stt_gap_s = int(puppet_cfg.get("stt_gap_ms", 400)) / 1000.0
-    self._stt_tail_s = int(puppet_cfg.get("stt_tail_ms", puppet_cfg.get("stt_gap_ms", 500))) / 1000.0
+    self._stt_tail_s = (
+      int(puppet_cfg.get("stt_tail_ms", puppet_cfg.get("stt_gap_ms", 500))) / 1000.0
+      if self._stt_is_streaming
+      else 0.0
+    )
     self._stt_tail_until = 0.0
     self._pending_stt_eou = False
+    # A transcript that trails off ("und dann ...") waits this long for the child to go on.
+    self._incomplete_hold_s = int(puppet_cfg.get("incomplete_hold_ms", 0)) / 1000.0
+    self._incomplete_hold_until = 0.0
+    self._incomplete_holds = 0
+    # Speech that resumes before the reply is audible belongs to the same turn.
+    self._yield_to_continuing_speech_enabled = bool(
+      puppet_cfg.get("yield_to_continuing_speech", False)
+    )
+    self._continuation_yields = 0
+    self._continuation_max_wait_s = int(puppet_cfg.get("continuation_max_wait_ms", 6000)) / 1000.0
+    self._stt_language = str((config.get("stt", {}) or {}).get("language", "de"))
     self._restart_on_partial = bool(puppet_cfg.get("restart_on_partial", True))
     self._barge_in_cooldown_s = int(puppet_cfg.get("barge_in_cooldown_ms", 2500)) / 1000.0
     self._barge_in_grace_s = int(puppet_cfg.get("barge_in_grace_ms", 1200)) / 1000.0
@@ -181,6 +204,24 @@ class Orchestrator:
     self._barge_in_clean_rms = float(puppet_cfg.get("barge_in_clean_rms", 0.022))
     self._mic_speech_rms = float(audio_cfg.get("speech_rms_threshold", puppet_cfg.get("barge_in_clean_rms", 0.015)))
     self._last_mic_rms = 0.0
+    # VAD input boost for quiet / children's speech, withheld while the robot's own
+    # voice (or its room tail) could still be in the mic.
+    self._vad_input_gain = float(vad_cfg.get("input_gain", 1.0))
+    self._vad_threshold = float(vad_cfg.get("threshold", 0.5))
+    self._vad_speaking_threshold = float(vad_cfg.get("speaking_threshold", self._vad_threshold))
+    self._vad_boost_holdoff_s = int(vad_cfg.get("input_gain_holdoff_ms", 600)) / 1000.0
+    self._tts_playback_ended_at = float("-inf")
+    self._vad_stuck_quiet_rms = float(vad_cfg.get("stuck_quiet_rms", 0.005))
+    self._vad_stuck_quiet_s = int(vad_cfg.get("stuck_quiet_ms", 0)) / 1000.0
+    self._vad_last_loud_at = time.monotonic()
+    self._mic_silent_since = 0.0
+    self._mic_silent_warned_at = float("-inf")
+    tts_cfg_pace = config.get("tts", {}) or {}
+    self._tts_sentence_pause_ms = float(tts_cfg_pace.get("sentence_pause_ms", 0))
+    self._tts_clause_pause_ms = float(tts_cfg_pace.get("clause_pause_ms", 0))
+    self._tts_prev_end = ""
+    self._tts_prev_trailing_ms = 0.0
+    self._tts_prev_chunk_done_at = 0.0
     self._utterance_peak_rms = 0.0
     self._barge_clean_since = 0.0
     self._echo_quiet_s = int(puppet_cfg.get("echo_quiet_ms", 2000)) / 1000.0
@@ -327,6 +368,36 @@ class Orchestrator:
       except Exception as exc:  # noqa: BLE001
         logger.warning("Face-speaker drive disabled: %s", exc)
         self._drive = None
+
+    # Voice DoA is only trusted in a front sector; a camera-detected person wins.
+    self._face_front_sector_deg = float(rs_cfg.get("doa_front_sector_deg", 110))
+    self._face_min_doa_samples = int(rs_cfg.get("doa_min_samples", 2))
+    self._face_min_doa_concentration = float(rs_cfg.get("doa_min_concentration", 0.5))
+    self._face_vision_max_age_s = float(rs_cfg.get("face_vision_max_age_s", 2.5))
+    self._face_vision_timeout_s = float(rs_cfg.get("face_vision_capture_timeout_s", 2.5))
+    self._face_vision_deadband_deg = float(rs_cfg.get("face_vision_deadband_deg", 8))
+    self._face_camera_hfov_deg = float(
+      (config.get("play", {}) or {}).get("follow", {}).get("camera_hfov_deg", 62.0)
+    )
+    self._face_scene = None
+    self._face_glimpse_thread: threading.Thread | None = None
+    if self._drive is not None and bool(rs_cfg.get("face_use_vision", False)) and mqtt_cfg:
+      try:
+        from puppet.mqtt.scene import SceneIngest
+
+        self._face_scene = SceneIngest(
+          broker=str(mqtt_cfg.get("broker", "127.0.0.1")),
+          port=int(mqtt_cfg.get("port", 1883)),
+          topic=str(mqtt_cfg.get("scene_topic", "robot/nav/scene")),
+          capture_topic=str(mqtt_cfg.get("capture_topic", "robot/nav/capture")),
+          capture_timeout_s=self._face_vision_timeout_s,
+          capture_view="traverse",  # the only eyes view that publishes its detections
+          name="face",
+        )
+        self._face_scene.start()
+      except Exception as exc:  # noqa: BLE001
+        logger.warning("Face-speaker vision disabled: %s", exc)
+        self._face_scene = None
 
     self._play = None
     self._play_scene = None
@@ -608,6 +679,9 @@ class Orchestrator:
     with self._state_lock:
       self.conversation.draft_user = ""
       self._last_stt_at = 0.0
+      self._incomplete_hold_until = 0.0
+      self._incomplete_holds = 0
+      self._continuation_yields = 0
     self._stt_reset()
     self._flush_stt_pre_roll()
 
@@ -630,6 +704,9 @@ class Orchestrator:
       self._last_stt_at = 0.0
       self._stt_tail_until = 0.0
       self._pending_stt_eou = False
+      self._incomplete_hold_until = 0.0
+      self._incomplete_holds = 0
+      self._continuation_yields = 0
       self._aec_barge_in_since = 0.0
       self._post_reply_cooldown_until = (
         time.monotonic() + self._post_reply_cooldown_s
@@ -804,6 +881,7 @@ class Orchestrator:
     maybe_reset_respeaker_on_start(self.config, device_index=device_index)
     # Pulse opens the ReSpeaker speaker with a 1s ALSA period unless we reload it.
     configure_low_latency_alsa_output(audio_cfg)
+    ensure_mic_volume_floor(audio_cfg)
     self._audio_devices_prepared = True
 
   def _open_capture(self) -> None:
@@ -829,6 +907,7 @@ class Orchestrator:
         device_rate=audio_cfg.get("output_rate"),
         frames_per_buffer=int(audio_cfg.get("output_frames_per_buffer", 512)),
         write_chunk_frames=int(audio_cfg.get("output_write_chunk_frames", 256)),
+        target_latency_ms=audio_cfg.get("output_target_latency_ms"),
         on_samples_committed=self._pump_mouth_timeline,
       )
 
@@ -859,6 +938,8 @@ class Orchestrator:
       self._playback.resume()
 
   def _stop_tts_playback(self) -> None:
+    if self._tts_playback_active:
+      self._tts_playback_ended_at = time.monotonic()
     self._tts_playback_active = False
     self._mouth_sync_active = False
     self._mouth.clear_sync()
@@ -1041,6 +1122,18 @@ class Orchestrator:
     return self._post_reply_cooldown_until > 0 and time.monotonic() < self._post_reply_cooldown_until
 
   def _handle_vad_events(self, mic: np.ndarray) -> bool:
+    if hasattr(self._vad, "input_gain") and (
+      self._vad_input_gain != 1.0 or self._vad_speaking_threshold != self._vad_threshold
+    ):
+      # While Elmo is audible the detector is plain and stricter: only a real
+      # interruption should register, not the residue of his own voice.
+      own_voice = (
+        self._tts_playback_active
+        or time.monotonic() - self._tts_playback_ended_at < self._vad_boost_holdoff_s
+      )
+      self._vad.input_gain = 1.0 if own_voice else self._vad_input_gain
+      self._vad.threshold = self._vad_speaking_threshold if own_voice else self._vad_threshold
+      self._vad.energy_assist = not own_voice
     events = self._vad.feed(mic)
     for event in events:
       logger.debug("VAD speech %s (prob=%.2f)", event.kind, self._vad.last_prob)
@@ -1054,6 +1147,13 @@ class Orchestrator:
           or self._reply_still_active()
         ):
           self._speech_during_guard = True
+        if (
+          self.state in (PipelineState.THINKING, PipelineState.SPEAKING)
+          and self._yield_to_continuing_speech()
+        ):
+          self._flush_stt_pre_roll()
+          self.bus.emit("vad_start")
+          continue
         if self.state == PipelineState.LISTENING:
           if self._in_post_reply_cooldown():
             continue
@@ -1067,31 +1167,65 @@ class Orchestrator:
             or (
               bool(self.conversation.draft_user.strip())
               and self._last_stt_at > 0
-              and now - self._last_stt_at < max(self._stt_tail_s, self._stt_gap_s) + 0.5
+              and (
+                now - self._last_stt_at < max(self._stt_tail_s, self._stt_gap_s) + 0.5
+                or now < self._incomplete_hold_until
+              )
             )
           )
           if continuing_turn:
             # Child paused briefly mid-sentence: keep accumulating into the live draft.
             self._stt_tail_until = 0.0
             self._pending_stt_eou = False
+            self._incomplete_hold_until = 0.0
+            # The words spoken before the VAD re-triggered are only in the pre-roll.
+            self._flush_stt_pre_roll()
           else:
             # New user turn only — do not reset during THINKING/SPEAKING (echo triggers VAD).
             self._latency.reset()
             self._trace.reset()
             self._begin_clean_stt_utterance()
+            self._request_face_glimpse()
         if self.state != PipelineState.LISTENING and (
           self._respeaker_interrupt_active or self.state == PipelineState.THINKING
         ):
           self._flush_stt_pre_roll()
         self.bus.emit("vad_start")
       elif event.kind == "end":
-        self._speech_active = False
-        if self.state == PipelineState.LISTENING and not self._in_post_reply_cooldown():
-          self._stt_tail_until = time.monotonic() + self._stt_tail_s
-          self._latency.mark_vad_end()
-        self.bus.emit("vad_end")
+        self._on_vad_end()
 
+    self._close_vad_held_open_by_noise()
     return False
+
+  def _on_vad_end(self) -> None:
+    self._speech_active = False
+    if self.state == PipelineState.LISTENING and not self._in_post_reply_cooldown():
+      self._stt_tail_until = time.monotonic() + self._stt_tail_s
+      self._latency.mark_vad_end()
+    self.bus.emit("vad_end")
+
+  def _close_vad_held_open_by_noise(self) -> None:
+    """End the utterance when the detector stays open but the mic has gone quiet.
+
+    Whole-utterance STT only transcribes once the VAD closes, so a detector kept
+    open by steady noise (fan, TV murmur) would leave the robot deaf.
+    """
+    if self._vad_stuck_quiet_s <= 0 or not self._vad_enabled:
+      return
+    now = time.monotonic()
+    if not self._speech_active or self._last_mic_rms >= self._vad_stuck_quiet_rms:
+      self._vad_last_loud_at = now
+      return
+    if self.state != PipelineState.LISTENING or now - self._vad_last_loud_at < self._vad_stuck_quiet_s:
+      return
+    logger.info(
+      "VAD still open after %.1fs of quiet mic (rms < %.3f) — closing the utterance",
+      now - self._vad_last_loud_at,
+      self._vad_stuck_quiet_rms,
+    )
+    self._vad_last_loud_at = now
+    self._vad.reset()
+    self._on_vad_end()
 
   def _should_feed_stt(self) -> bool:
     if self._respeaker_interrupt_active:
@@ -1141,6 +1275,10 @@ class Orchestrator:
 
     if text.strip():
       self._latency.mark_stt_partial()
+    draft = self.conversation.draft_user
+    if not self._stt_is_streaming and draft and not draft[-1].isspace() and not text[:1].isspace():
+      # Whole-utterance STT returns bare text; streaming tokens carry their own spaces.
+      text = f" {text}"
     self.conversation.append_draft(text)
     self._last_stt_at = time.monotonic()
     self._trace.stt_partial(text, self.conversation.draft_user)
@@ -1181,8 +1319,15 @@ class Orchestrator:
       self._last_stt_at = 0.0
       self._stt_reset()
       return False
+    if time.monotonic() < self._incomplete_hold_until:
+      return False
     if self._user_speaking():
-      quiet_s = max(self._stt_gap_s, self._stt_tail_s, 0.8)
+      # Streaming STT going quiet means the VAD is stuck on noise. Whole-utterance
+      # STT is always quiet until the VAD closes, so only a very long open VAD counts.
+      quiet_s = max(self._stt_gap_s, self._stt_tail_s, 0.8) if self._stt_is_streaming else 12.0
+      if self._continuation_yields > 0:
+        # Already put a reply on hold for this speech (a TV keeps talking): bounded wait.
+        quiet_s = min(quiet_s, self._continuation_max_wait_s)
       if self._last_stt_at <= 0 or time.monotonic() - self._last_stt_at < quiet_s:
         return False
     return True
@@ -1196,10 +1341,62 @@ class Orchestrator:
     if self._can_start_generation():
       self._start_generation()
 
+  def _yield_to_continuing_speech(self) -> bool:
+    """The child went on talking before the reply became audible: wait for the rest.
+
+    The VAD closes a turn after a short silence, which is shorter than many of a
+    child's mid-sentence pauses. Nothing has been said yet, so the reply is
+    dropped, the draft is kept and the next transcript is appended to it.
+    """
+    blockers = {
+      "disabled": not self._yield_to_continuing_speech_enabled,
+      "streaming_stt": self._stt_is_streaming,
+      # SPEAKING starts at the first LLM token; what matters is whether any audio went out.
+      "reply_audible": self._tts_playback_active or self._playback_started_at > 0,
+      "barge_in_probe": self._respeaker_interrupt_active,
+      "no_reply": not self._reply_in_progress,
+      "announce": self._play_announce_active,
+      "yield_cap": self._continuation_yields >= 2,
+      "no_draft": not self.conversation.draft_user.strip(),
+    }
+    if any(blockers.values()):
+      logger.debug(
+        "Speech during reply not treated as continuation: %s",
+        ",".join(name for name, hit in blockers.items() if hit),
+      )
+      return False
+    self._continuation_yields += 1
+    logger.info("Speech resumed before the reply started — waiting for the rest of the sentence")
+    self._reply_in_progress = False
+    self._worker.stop()
+    self._tts_pipeline.stop()
+    self._stop_tts_playback()
+    self._unmute_playback()
+    self._resume_stt_after_llm()
+    self._current_reply_text = ""
+    self._incomplete_hold_until = 0.0
+    self._stt_tail_until = 0.0
+    self._last_stt_at = time.monotonic()
+    self._set_state(PipelineState.LISTENING)
+    return True
+
+  def _hold_incomplete_utterance(self, text: str) -> bool:
+    """Give a child who trailed off a moment to finish before answering."""
+    if self._incomplete_hold_s <= 0 or self.state != PipelineState.LISTENING:
+      return False
+    if self._incomplete_holds >= 2 or not looks_incomplete(text, self._stt_language):
+      return False
+    self._incomplete_holds += 1
+    self._incomplete_hold_until = time.monotonic() + self._incomplete_hold_s
+    logger.info("Utterance trails off (%r) — waiting %.1fs for the rest", text, self._incomplete_hold_s)
+    return True
+
   def _on_transcript(self, segment: TranscriptSegment) -> None:
     if segment.text:
       self._on_stt_partial(segment.text)
     if segment.end_of_utterance:
+      if segment.text and self._hold_incomplete_utterance(segment.text):
+        return
       self._on_stt_eou()
 
   def _tick_stt_tail(self) -> None:
@@ -1292,6 +1489,9 @@ class Orchestrator:
       return
     # Trailing-audio feed after VAD end is only needed until generation starts.
     self._stt_tail_until = 0.0
+    self._incomplete_hold_until = 0.0
+    self._incomplete_holds = 0
+    self._tts_prev_end = ""
     self._recent_tts_phrases.clear()
     self._spoken_reply_corpus = ""
     self._current_reply_text = ""
@@ -1617,17 +1817,95 @@ class Orchestrator:
       err = -err
     return err
 
+  def _request_face_glimpse(self) -> None:
+    """Ask eyes for a quick person check while the child is still talking."""
+    ingest = self._face_scene
+    if ingest is None or self._drive is None:
+      return
+    if ingest.scene_age_s() <= self._face_vision_max_age_s:
+      return
+    thread = self._face_glimpse_thread
+    if thread is not None and thread.is_alive():
+      return
+
+    def _capture() -> None:
+      result = ingest.request_capture(timeout_s=self._face_vision_timeout_s)
+      if not result.get("ok"):
+        logger.debug("Face glimpse failed: %s", result.get("error"))
+
+    self._face_glimpse_thread = threading.Thread(
+      target=_capture, daemon=True, name="puppet-face-glimpse"
+    )
+    self._face_glimpse_thread.start()
+
+  def _center_on_person_after_turn(self, turn_ms: int) -> None:
+    """The voice gives a rough direction; once turned, the camera centres on who is there."""
+    ingest = self._face_scene
+    drive = self._drive
+    if ingest is None or drive is None:
+      return
+    thread = self._face_glimpse_thread
+    if thread is not None and thread.is_alive():
+      return
+
+    def _check() -> None:
+      time.sleep(turn_ms / 1000.0 + 0.25)  # chassis at rest: no motion blur
+      result = ingest.request_capture(timeout_s=self._face_vision_timeout_s)
+      if not result.get("ok"):
+        logger.debug("Face check failed: %s", result.get("error"))
+        return
+      bearing = person_bearing_deg(result, camera_hfov_deg=self._face_camera_hfov_deg)
+      if bearing is None:
+        logger.info("Face check: nobody in view after the turn")
+      elif abs(bearing) < self._face_vision_deadband_deg:
+        logger.info("Face check: person centred (%+.0f°)", bearing)
+      else:
+        logger.info("Face check: person at %+.0f° — correcting", bearing)
+        drive.turn_by(bearing, source="vision")
+
+    self._face_glimpse_thread = threading.Thread(
+      target=_check, daemon=True, name="puppet-face-check"
+    )
+    self._face_glimpse_thread.start()
+
+  def _face_person_bearing(self) -> float | None:
+    """Bearing of a person the camera saw during this utterance, if any."""
+    candidates = [i for i in (self._face_scene, self._play_scene) if i is not None]
+    if not candidates:
+      return None
+    ingest = min(candidates, key=lambda item: item.scene_age_s())
+    if ingest.scene_age_s() > self._face_vision_max_age_s:
+      return None
+    return person_bearing_deg(ingest.latest_scene(), camera_hfov_deg=self._face_camera_hfov_deg)
+
   def _maybe_face_speaker(self) -> None:
-    """Publish a one-shot turn so the chassis faces the latched DoA direction."""
+    """Turn the chassis toward the speaker: camera person first, front-sector DoA second."""
     if self._drive is None or not self._respeaker_doa.enabled:
       if self._respeaker_doa.enabled:
         self._respeaker_doa.clear_utterance()
       return
-    az = self._respeaker_doa.take_utterance_azimuth()
-    if az is None:
-      logger.debug("DoA face skipped — no azimuth samples this utterance")
+    doa = doa_estimate(
+      self._respeaker_doa.take_utterance_samples(),
+      front_deg=self._drive.front_deg,
+      invert=self._drive.invert,
+    )
+    decision = plan_face_turn(
+      doa=doa,
+      person_bearing=self._face_person_bearing(),
+      front_sector_deg=self._face_front_sector_deg,
+      deadband_deg=self._drive.deadband_deg,
+      max_turn_deg=self._drive.max_turn_deg,
+      vision_deadband_deg=self._face_vision_deadband_deg,
+      min_doa_samples=self._face_min_doa_samples,
+      min_doa_concentration=self._face_min_doa_concentration,
+    )
+    if decision.turn_deg == 0.0:
+      logger.info("Face skip (%s): %s", decision.source, decision.reason)
       return
-    self._drive.face_azimuth(az)
+    logger.info("Face %s: %s", decision.source, decision.reason)
+    result = self._drive.turn_by(decision.turn_deg, source=decision.source)
+    if decision.source == "doa" and result.get("ok"):
+      self._center_on_person_after_turn(int(result.get("dur", 0)))
 
   def _best_scene_ingest(self):
     """Prefer the ingest with the newest robot/nav/scene (play or voice)."""
@@ -1900,6 +2178,11 @@ class Orchestrator:
 
   def _end_stt_turn(self) -> None:
     """Flush and close the streaming STT session after a completed reply."""
+    if not self._stt_is_streaming:
+      # Whole-utterance STT has no session to flush; transcribing leftover audio
+      # here would only block the mic loop for a result that is thrown away.
+      self._stt_reset()
+      return
     try:
       final = self._stt_finalize()
       if final and final.text.strip() and not self._is_stt_noise_tail(final.text):
@@ -1943,21 +2226,40 @@ class Orchestrator:
       lead_in_ms = max(lead_in_ms, short_ms)
     return lead_in_ms
 
+  def _tts_pause_before_chunk(self, samples: np.ndarray) -> int:
+    """Silence to insert so consecutive sentences are not butted together.
+
+    Some voices are trained on tightly trimmed clips and emit no edge silence,
+    which makes multi-sentence replies sound rushed. Tops the gap up to the
+    configured pause; never delays the first audio of a reply.
+    """
+    if not self._tts_prev_end or self._tts_prev_chunk_done_at <= 0:
+      return 0
+    target = (
+      self._tts_sentence_pause_ms if self._tts_prev_end == "sentence" else self._tts_clause_pause_ms
+    )
+    if target <= 0:
+      return 0
+    waited_ms = (time.monotonic() - self._tts_prev_chunk_done_at) * 1000.0
+    if waited_ms > 800.0:
+      return 0
+    lead_ms = edge_silence_ms(samples, self.tts.sample_rate())[0]
+    return max(0, int(round(target - self._tts_prev_trailing_ms - lead_ms - waited_ms)))
+
   def _play_tts_chunk(self, phrase: str, chunk: TtsChunk) -> None:
     if not self._reply_in_progress:
       return
     assert self._playback is not None
     first_chunk = not self._tts_logged_current
-    lead_in_ms = 0
     samples = chunk.samples
-    lead_in_samples = 0
-    if first_chunk:
-      lead_in_ms = self._tts_lead_in_ms(phrase)
-      lead_in_samples = int(self.tts.sample_rate() * lead_in_ms / 1000)
+    lead_in_ms = self._tts_lead_in_ms(phrase) if first_chunk else 0
+    pad_ms = max(lead_in_ms, self._tts_pause_before_chunk(samples))
+    lead_in_samples = int(self.tts.sample_rate() * pad_ms / 1000)
+    if pad_ms > 0:
       samples = prepend_lead_in_silence(
         samples,
         self.tts.sample_rate(),
-        lead_in_ms,
+        pad_ms,
       )
     if chunk.mouth_timeline and self._mouth_mode == "word" and int(samples.size) > 0:
       timeline = shift_timeline(
@@ -2020,13 +2322,23 @@ class Orchestrator:
       self._latency.mark_speaker(lead_in_ms=lead_in_ms, output_latency_ms=output_ms)
       self._trace.tts_playing(phrase)
       self._tts_logged_current = True
-    conditioned = condition_tts_chunk(samples, self.tts.sample_rate())
+    # Fade the speech itself, then pad: fading the padded buffer would leave the onset unfaded.
+    conditioned = prepend_lead_in_silence(
+      condition_tts_chunk(chunk.samples, self.tts.sample_rate()),
+      self.tts.sample_rate(),
+      pad_ms,
+    )
     pcm = np.clip(conditioned * 32767.0, -32768, 32767).astype(np.int16).tobytes()
     self._playback.play_int16(pcm)
     self._mouth.pump_timeline(self._playback)
     self._mouth_reply_samples += int(samples.size)
+    # Piper yields one chunk per sentence, so another chunk of this phrase follows a full stop.
+    self._tts_prev_end = "sentence"
+    self._tts_prev_trailing_ms = edge_silence_ms(chunk.samples, self.tts.sample_rate())[1]
+    self._tts_prev_chunk_done_at = time.monotonic()
 
   def _on_tts_phrase_end(self, _phrase: str) -> None:
+    self._tts_prev_end = "clause" if _phrase.rstrip().endswith((",", ";", ":")) else "sentence"
     self._mouth.on_phrase_end()
     if self._playback is not None:
       self._playback.flush()
@@ -2048,8 +2360,26 @@ class Orchestrator:
       return self._should_feed_stt()
     return False
 
+  def _watch_mic_silence(self) -> None:
+    """Warn when the mic delivers pure digital zeros (Pulse source at 0% / muted)."""
+    if self._last_mic_rms > 0.0:
+      self._mic_silent_since = 0.0
+      return
+    now = time.monotonic()
+    if self._mic_silent_since <= 0:
+      self._mic_silent_since = now
+      return
+    if now - self._mic_silent_since >= 5.0 and now - self._mic_silent_warned_at >= 120.0:
+      self._mic_silent_warned_at = now
+      logger.warning(
+        "Microphone has delivered digital silence for %.0fs — muted "
+        "(Eye HMI mic slider at 0%%)? The robot hears nothing until it is raised.",
+        now - self._mic_silent_since,
+      )
+
   def _handle_audio_chunk(self, mic: np.ndarray, sample_rate: int) -> None:
     self._last_mic_rms = rms_energy(mic)
+    self._watch_mic_silence()
     if self._speech_active and self._last_mic_rms > self._utterance_peak_rms:
       self._utterance_peak_rms = self._last_mic_rms
     self._handle_vad_events(mic)
@@ -2074,11 +2404,17 @@ class Orchestrator:
     if self._respeaker_interrupt_active:
       if self._reply_still_active() and self._user_speaking_now():
         self._respeaker_interrupt_started_at = time.monotonic()
-      elif (
-        not self._respeaker_interrupt_heard_text
-        and time.monotonic() - self._respeaker_interrupt_started_at >= self._respeaker_interrupt_timeout_s
-      ):
-        self._resume_reply_after_noise_probe()
+      elif not self._respeaker_interrupt_heard_text:
+        if not self._stt_is_streaming:
+          probe_seg = self._stt_finalize()
+          if probe_seg and probe_seg.text:
+            self._on_transcript(probe_seg)
+        if (
+          self._respeaker_interrupt_active
+          and not self._respeaker_interrupt_heard_text
+          and time.monotonic() - self._respeaker_interrupt_started_at >= self._respeaker_interrupt_timeout_s
+        ):
+          self._resume_reply_after_noise_probe()
 
     if self._tick_aec_barge_in(mic):
       return
@@ -2090,10 +2426,18 @@ class Orchestrator:
       if segment:
         self._on_transcript(segment)
     elif (
-      self.state == PipelineState.LISTENING
+      (
+        self.state == PipelineState.LISTENING
+        # A reply being prepared, nothing audible yet (SPEAKING starts at the first LLM token).
+        or (
+          self.state in (PipelineState.THINKING, PipelineState.SPEAKING)
+          and self._playback_started_at <= 0
+        )
+      )
       and not self._tts_playback_active
       and not self._in_post_reply_cooldown()
     ):
+      # Also while a reply is being prepared: speech that resumes then needs its onset too.
       self._stt_pre_roll.write(mic)
 
     self._tick_stt_tail()
@@ -2223,6 +2567,9 @@ class Orchestrator:
     if self._scene_ingest is not None:
       self._scene_ingest.stop()
       self._scene_ingest = None
+    if self._face_scene is not None:
+      self._face_scene.stop()
+      self._face_scene = None
     if self._log_pub is not None:
       self._log_pub.stop()
       self._log_pub = None

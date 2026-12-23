@@ -287,6 +287,49 @@ def _load_module_tokens(args: str) -> list[str]:
   return tokens
 
 
+def parse_pulse_volume_percent(volume_out: str) -> int | None:
+  """Highest channel percentage from ``pactl get-{sink,source}-volume`` output."""
+  values = [int(m) for m in re.findall(r"(\d+)%", volume_out)]
+  return max(values) if values else None
+
+
+def ensure_mic_volume_floor(audio_cfg: dict[str, Any] | None = None) -> int | None:
+  """Raise the capture source volume when it is below ``mic_volume_floor_percent``.
+
+  Off unless that key is set: the Eye HMI mic slider at 0% is how the robot is
+  muted, and Pulse keeps it across reboots on purpose. Returns the volume in effect.
+  """
+  cfg = audio_cfg or {}
+  floor = int(cfg.get("mic_volume_floor_percent", 0))
+  restore = int(cfg.get("mic_volume_restore_percent", 100))
+  if floor <= 0:
+    return None
+  try:
+    capture_sources = "\n".join(
+      line for line in _pactl("list", "sources", "short").splitlines() if ".monitor" not in line
+    )
+    source = pick_respeaker_pulse_name(capture_sources) or _pactl("get-default-source").strip()
+    percent = parse_pulse_volume_percent(_pactl("get-source-volume", source))
+    muted = "yes" in _pactl("get-source-mute", source).lower()
+    if percent is None:
+      return None
+    if percent >= floor and not muted:
+      return percent
+    _pactl("set-source-volume", source, f"{restore}%")
+    _pactl("set-source-mute", source, "0")
+  except (FileNotFoundError, RuntimeError, subprocess.TimeoutExpired) as exc:
+    logger.info("Mic volume check skipped (%s)", exc)
+    return None
+  logger.warning(
+    "Mic volume was %d%%%s (below the %d%% floor) — restored to %d%% so the robot can hear",
+    percent,
+    " and muted" if muted else "",
+    floor,
+    restore,
+  )
+  return restore
+
+
 def _pactl(*args: str) -> str:
   result = subprocess.run(
     ["pactl", *args],

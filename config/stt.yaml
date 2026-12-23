@@ -1,13 +1,69 @@
-# Speech-to-text (Nemotron via parakeet.cpp). Language from config/language/<locale>.yaml.
+# Speech-to-text (whisper.cpp CUDA default; parakeet.cpp still supported via backend: parakeet).
+# Language is injected from config/language/<locale>.yaml.
 
 stt:
-  backend: parakeet
-  model_path: models/stt/nemotron-3.5-asr-streaming-0.6b-q8_0.gguf
+  backend: whisper
+  # Diagnostics: set to a directory to keep every utterance sent to Whisper as a
+  # wav plus an index.tsv line (newest 400). These are recordings of whoever is
+  # talking to the robot; leave empty unless you are tuning.
+  dump_dir:
+  model_path: models/stt/ggml-small-q5_1.bin
+  whisper:
+    use_gpu: true
+    flash_attn: true
+    no_speech_thold: 0.6
+    logprob_thold: -1.0
+    min_audio_ms: 180
+    min_rms: 0.004          # a buffer needs min_loud_ms of 20 ms frames at this level...
+    min_loud_ms: 120        # ...to be transcribed (the room idles near 0.001)
+    max_utterance_s: 20.0
+    # Whisper's mean token log-probability. Below about -1.0 the transcript is
+    # nearly always wrong; below this value it is dropped (noise, mumbling)
+    # rather than answered. The value is logged per utterance at DEBUG.
+    min_avg_logprob: -1.5
+  # Speech that is confidently in another household language is not meant for
+  # the active persona (e.g. adults talking French while Elmo is German) and is
+  # dropped instead of decoded. Accented speech fools the audio language ID, so
+  # the second model's transcript has the last word: if it is written in the
+  # persona's language the utterance is kept, if it is written in another
+  # household language it is dropped.
+  language_gate:
+    enabled: true
+    languages: [de, fr, en]
+    min_other_prob: 0.80
+    max_active_prob: 0.10
+    min_speech_s: 1.6       # seconds of actual speech, not of the padded buffer
+    # Between strict_min_speech_s and min_speech_s an utterance is dropped only
+    # on a near-certain language ID (adults' short sentences; children's
+    # one-word answers score lower and pass).
+    strict_min_speech_s: 0.4
+    strict_min_other_prob: 0.95
+    strict_max_active_prob: 0.02
+    # Any length: dropped when Whisper is also guessing (low log-probability) and
+    # sees no sign of the active language.
+    unsure_logprob: -1.0
+    unsure_max_active_prob: 0.05
+  # Second model (Cohere Transcribe 2.0 nano via transcribe.cpp), used when
+  # Whisper's own confidence (mean token log-probability) is low: children's
+  # 4-6 word questions are where Whisper small guesses. It runs in its own
+  # process on the CPU, started on every utterance next to Whisper (GPU), so its
+  # answer is normally ready when needed. Setup: ./scripts/build_transcribe.sh
+  # and the GGUF below. Missing library or model: a warning, Whisper only.
+  second_opinion:
+    enabled: true
+    model_path: models/stt/cohere-transcribe-2.0-nano-Q8_0.gguf
+    library: build/native/transcribe-cpu/src/libtranscribe.so
+    backend: auto
+    n_threads: 6
+    speculative: true
+    below_logprob: -0.4
+    min_audio_s: 1.0
+    max_audio_s: 6.0        # longer utterances: Whisper alone (its strength)
+    timeout_s: 1.2          # no answer in time -> keep Whisper's transcript
+  # Retained for backend: parakeet fallback
   streaming:
-    chunk_ms: 320        # 80 / 160 / 320 / 560 / 1120 — 320ms is live-mic; 1120 dropped short turns
+    chunk_ms: 320
     strip_lang_tags: true
-  # Nemotron uses normalize="NA" (no per-utterance mel gain normalization), so
-  # soft-limited speech AGC lifts quieter / further / children's speech into its sweet spot.
   input_gain:
     enabled: true
     target_rms: 0.10
@@ -15,8 +71,8 @@ stt:
     max_gain: 4.5
     noise_floor_rms: 0.006
     peak_limit: 0.90
-  n_threads: 1
+  n_threads: 4
   n_batch: 1
   suspend_during_llm: false
   warmup: true
-  warmup_ms: 1500
+  warmup_ms: 1000

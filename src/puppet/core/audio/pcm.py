@@ -59,6 +59,41 @@ def prepend_lead_in_silence(
   return np.concatenate([silence, chunk.astype(np.float32, copy=False)])
 
 
+def loud_ms(samples: np.ndarray, sample_rate: int, threshold: float, *, frame_ms: float = 20.0) -> float:
+  """Total duration of the frames whose RMS reaches ``threshold``.
+
+  A whole-buffer RMS is diluted by the pre-roll and the trailing silence around
+  a short or quiet utterance; the loud part is what tells speech from an empty buffer.
+  """
+  frame = max(1, int(sample_rate * frame_ms / 1000.0))
+  n = samples.size // frame
+  if n == 0:
+    return 0.0
+  frames = samples[: n * frame].astype(np.float32, copy=False).reshape(n, frame)
+  rms = np.sqrt(np.mean(np.square(frames, dtype=np.float64), axis=1))
+  return float(np.count_nonzero(rms >= threshold)) * frame_ms
+
+
+def edge_silence_ms(
+  samples: np.ndarray,
+  sample_rate: int,
+  *,
+  rel_threshold: float = 0.03,
+) -> tuple[float, float]:
+  """Leading and trailing near-silence of a TTS chunk, in milliseconds."""
+  if samples.size == 0 or sample_rate <= 0:
+    return 0.0, 0.0
+  mag = np.abs(samples.astype(np.float32, copy=False))
+  peak = float(mag.max())
+  if peak <= 0.0:
+    total = samples.size * 1000.0 / sample_rate
+    return total, total
+  active = np.flatnonzero(mag > peak * rel_threshold)
+  lead = int(active[0])
+  trail = int(samples.size - 1 - active[-1])
+  return lead * 1000.0 / sample_rate, trail * 1000.0 / sample_rate
+
+
 def condition_tts_chunk(
   samples: np.ndarray,
   sample_rate: int,

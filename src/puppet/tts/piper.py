@@ -23,6 +23,7 @@ from puppet.tts.alignments import (
   word_cues_from_alignments,
 )
 from puppet.tts.base import TtsBackend
+from puppet.tts.interjections import fix_interjections
 from puppet.tts.types import TtsChunk
 
 logger = logging.getLogger(__name__)
@@ -37,10 +38,18 @@ def speed_to_length_scale(speed: float) -> float | None:
   return 1.0 / speed
 
 
-def _build_syn_config(*, speed: float, speaker_id: int | None) -> SynthesisConfig:
+def _build_syn_config(
+  *,
+  speed: float,
+  speaker_id: int | None,
+  noise_w: float | None = None,
+  noise_scale: float | None = None,
+) -> SynthesisConfig:
   return SynthesisConfig(
     speaker_id=speaker_id,
     length_scale=speed_to_length_scale(speed),
+    noise_w_scale=noise_w,
+    noise_scale=noise_scale,
   )
 
 
@@ -91,6 +100,8 @@ class PiperTts(TtsBackend):
     device: str = "cpu",
     speaker_id: int | None = None,
     speed: float = 1.0,
+    noise_w: float | None = None,
+    noise_scale: float | None = None,
     n_threads: int = 0,
     include_alignments: bool = False,
     mouth_timing: MouthTiming | None = None,
@@ -99,7 +110,14 @@ class PiperTts(TtsBackend):
   ) -> None:
     self._speaker_id = speaker_id
     self._speed = float(speed)
-    self._syn_config = _build_syn_config(speed=self._speed, speaker_id=speaker_id)
+    # noise_w drives VITS' stochastic duration predictor: lower = steadier rhythm.
+    self._custom_noise = noise_w is not None or noise_scale is not None
+    self._syn_config = _build_syn_config(
+      speed=self._speed,
+      speaker_id=speaker_id,
+      noise_w=noise_w,
+      noise_scale=noise_scale,
+    )
     self._stopped = False
     self._n_threads = max(0, int(n_threads))
     self._model_path = model_path
@@ -113,6 +131,7 @@ class PiperTts(TtsBackend):
       use_cuda=use_cuda,
       n_threads=self._n_threads,
     )
+    self._espeak_voice = str(getattr(getattr(self._voice, "config", None), "espeak_voice", "") or "")
     self._include_alignments = include_alignments and model_has_phoneme_duration(model_path)
     self._sample_rate = self._detect_sample_rate(config_path)
     thread_note = str(self._n_threads) if self._n_threads > 0 else "default"
@@ -141,12 +160,13 @@ class PiperTts(TtsBackend):
 
   def synthesize_stream(self, text: str) -> Iterator[TtsChunk]:
     self._stopped = False
-    text = text.strip()
+    text = fix_interjections(text.strip(), self._espeak_voice)
     if not text:
       return
 
     use_stream_raw = (
       self._speed == 1.0
+      and not self._custom_noise
       and not self._include_alignments
       and hasattr(self._voice, "synthesize_stream_raw")
     )
@@ -267,6 +287,8 @@ def create_tts(config: dict[str, Any]) -> TtsBackend:
     device=tts_cfg.get("device", "cpu"),
     speaker_id=tts_cfg.get("speaker_id"),
     speed=float(tts_cfg.get("speed", 1.0)),
+    noise_w=float(tts_cfg["noise_w"]) if tts_cfg.get("noise_w") is not None else None,
+    noise_scale=float(tts_cfg["noise_scale"]) if tts_cfg.get("noise_scale") is not None else None,
     n_threads=int(tts_cfg.get("n_threads", 0)),
     include_alignments=mouth_enabled,
     mouth_timing=MouthTiming.from_config(config),

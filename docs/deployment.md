@@ -23,7 +23,35 @@ pip install -e ".[dev]"
 
 ## 3. Native builds
 
-### parakeet.cpp (STT)
+### whisper.cpp (STT, default)
+
+```bash
+# whisper.cpp + pybind11 binding (clones to vendor/native/, CUDA on when nvcc exists)
+./scripts/build_whisper.sh
+curl -L -o models/stt/ggml-small-q5_1.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin
+
+# CPU-only build (development machines)
+WHISPER_CUDA=0 ./scripts/build_whisper.sh
+```
+
+Rebuild after any change under `bindings/whisper/`. The binding returns the
+transcript plus Whisper's language probabilities, which `stt.language_gate`
+uses to drop speech in another household language.
+
+### transcribe.cpp (second-opinion STT, optional)
+
+```bash
+# CPU build of libtranscribe + the transcribe_cpp Python binding (about 5 minutes on a Jetson)
+PYTHON=.venv/bin/python ./scripts/build_transcribe.sh
+curl -L -o models/stt/cohere-transcribe-2.0-nano-Q8_0.gguf \
+  https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/resolve/main/cohere-transcribe-2.0-nano-Q8_0.gguf
+```
+
+Used by `stt.second_opinion`. Without the library or the model the brain logs a
+warning and runs on Whisper alone.
+
+### parakeet.cpp (STT, `stt.backend: parakeet`)
 
 Requires `pybind11` for the Python binding. `build_parakeet.sh` installs it automatically if missing, or you can pre-install:
 
