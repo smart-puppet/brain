@@ -267,6 +267,9 @@ def test_when_the_reply_says_elmo_dances_he_does(tmp_path: Path) -> None:
   orch.conversation.draft_user = "Kennst du Danzel?"  # the recogniser's "Kannst du tanzen?"
   orch._start_generation()
   _wait_for_generation(orch)
+  deadline = time.monotonic() + 3.0  # the song is queued when the reply is finished
+  while (CLIP_MARK + "s01") not in dancing_at and time.monotonic() < deadline:
+    time.sleep(0.02)
   assert spoken[-1] == CLIP_MARK + "s01"
   assert dancing_at[CLIP_MARK + "s01"] is True
   assert not orch._dancer.active

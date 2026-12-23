@@ -47,7 +47,11 @@ class PlaySupervisor:
     busy_fn: Optional[BusyFn] = None,
     heading_fn: Optional[Callable[[], Optional[float]]] = None,
     announce_fn: Optional[Callable[[str], None]] = None,
+    settle_roll_ms: int = 450,
+    settle_turn_ms: int = 200,
   ) -> None:
+    self._settle_roll_s = max(0, int(settle_roll_ms)) / 1000.0
+    self._settle_turn_s = max(0, int(settle_turn_ms)) / 1000.0
     self._scene = scene
     self._drive = drive
     self.cfg = config or PlayConfig()
@@ -487,5 +491,8 @@ class PlaySupervisor:
             logger.exception("Play announce failed (%s)", nudge.reason)
         continue
       if nudge.dur_ms > 0 and nudge.cmd != "idle":
-        # A new dur>0 command preempts the chassis. Finish this sweep first.
-        self._stop.wait(min(nudge.dur_ms, 8000) / 1000.0)
+        # A new dur>0 command preempts the chassis. Finish this sweep first, then
+        # let the body come to rest: the tall puppet rocks after a roll, and a
+        # picture taken while it nods at the floor reads "something 0.5 m ahead".
+        settle_s = self._settle_roll_s if nudge.cmd in ("forward", "backward") else self._settle_turn_s
+        self._stop.wait(min(nudge.dur_ms, 8000) / 1000.0 + settle_s)

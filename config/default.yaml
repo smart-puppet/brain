@@ -51,6 +51,11 @@ play:
   enabled: true
   allow_motion: true          # set false to keep voice intents but never roll
   tick_s: 0.15
+  # Wait this long after a move before the next picture. On the robot, pictures
+  # taken 150 ms after a forward roll read "person at 0.5 m, floor blocked"
+  # (the puppet nods forward when it stops); 300 ms later they read 2.5 m again.
+  settle_roll_ms: 450
+  settle_turn_ms: 200
   capture_timeout_s: 8
   odom:
     period_ms: 50             # MCU KAL stream period during follow/seek (20 Hz)

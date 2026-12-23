@@ -45,6 +45,9 @@ class PlayConfig:
   # A person standing right at the robot fills the frame and the detector drops
   # them now and then: wait this many frames before searching for them.
   close_lost_ticks_max: int = 4
+  # Person no longer detected but something stands where they stood (legs fill
+  # the picture): stay put this many frames (about 0.3 s each), then look for them.
+  close_wait_ticks_max: int = 12
   # A person last seen further out than this (0 centre, 1 frame edge) walked out
   # of the picture; nearer the centre, a missing box is the detector flickering
   # or the person stepping behind something.
@@ -112,6 +115,7 @@ class PlayMemory:
   last_person_side: str = ""
   last_person_m: Optional[float] = None
   close_lost_ticks: int = 0
+  close_wait_ticks: int = 0
   # Where in the frame the person should be now (-1 left edge .. +1 right edge).
   last_person_cx: Optional[float] = None
   chase_left_m: float = 0.0
@@ -360,9 +364,14 @@ def plan_follow(
       and mem.last_person_m is not None
       and mem.last_person_m <= cfg.follow_stop_m + 0.3
       and closest_m is not None
-      and closest_m <= cfg.follow_stop_m
+      # ...and something still stands about where they stood, not a sofa further off
+      and closest_m <= min(cfg.follow_stop_m, mem.last_person_m + 0.3)
     ):
-      return DriveNudge("idle", reason="close")
+      # Not for ever: on the robot it stood like this for two minutes facing a
+      # piece of furniture after the child had walked away.
+      mem.close_wait_ticks += 1
+      if mem.close_wait_ticks <= max(0, cfg.close_wait_ticks_max):
+        return DriveNudge("idle", reason="close")
     return _plan_lost(
       scene,
       mem,
@@ -377,6 +386,7 @@ def plan_follow(
   mem.search_phase = ""
   mem.spun_ms = 0
   mem.close_lost_ticks = 0
+  mem.close_wait_ticks = 0
   person_m = _finite_m(person.get("dist_m"))
   mem.last_person_m = person_m
   mem.chase_left_m = (

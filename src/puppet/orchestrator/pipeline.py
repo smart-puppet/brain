@@ -567,6 +567,8 @@ class Orchestrator:
           busy_fn=self._is_voice_busy,
           heading_fn=self._play_heading_error,
           announce_fn=self._announce_play_event,
+          settle_roll_ms=int(play_cfg.get("settle_roll_ms", 450)),
+          settle_turn_ms=int(play_cfg.get("settle_turn_ms", 200)),
         )
         self._play.start()
         logger.info(

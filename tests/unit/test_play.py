@@ -1126,3 +1126,32 @@ def test_approach_that_gets_no_nearer_stops_pushing() -> None:
     scene["sectors"] = {"left": dist, "center": dist, "right": dist}
     reasons.append(plan_follow(scene, mem, cfg).reason)
   assert set(reasons) == {"approach"}
+
+
+def test_waiting_in_front_of_a_vanished_person_ends() -> None:
+  # Robot log, 23 Dec 18:43-18:45: 330 frames of "idle (close)" with nobody in
+  # view and a piece of furniture 1.2-1.4 m away. The child had long gone.
+  cfg = PlayConfig(follow_stop_m=1.5, close_wait_ticks_max=12, lost_ticks_max=2)
+  mem = PlayMemory()
+  near = {
+    "closest_m": 1.1,
+    "sectors": {"left": 1.4, "center": 1.1, "right": 1.4},
+    "objects": [{"label": "person", "dist_m": 1.2, "bearing": "center", "cx": 0.0}],
+  }
+  legs = {"closest_m": 1.2, "sectors": {"left": 1.4, "center": 1.2, "right": 1.4}, "objects": []}
+  assert plan_follow(near, mem, cfg).reason == "close"
+  reasons = [plan_follow(legs, mem, cfg).reason for _ in range(40)]
+  waited = reasons.index("lost")
+  assert 12 <= waited <= 16 and set(reasons[:waited]) == {"close"}  # about 4 s, not two minutes
+  assert reasons[waited : waited + 2] == ["lost", "lost"]
+  assert reasons[waited + 2] in ("chase", "scan", "recover")  # goes looking
+  assert "close" not in reasons[waited:]
+
+  # Furniture well behind where the person stood is not "their legs".
+  mem = PlayMemory()
+  plan_follow(
+    {**near, "objects": [{"label": "person", "dist_m": 0.7, "bearing": "center", "cx": 0.0}]}, mem, cfg
+  )
+  sofa = {"closest_m": 1.4, "sectors": {"left": 1.4, "center": 1.4, "right": 1.4}, "objects": []}
+  reasons = [plan_follow(sofa, mem, cfg).reason for _ in range(6)]
+  assert reasons == ["close"] * 4 + ["lost", "lost"]  # a second or so, then it looks for them
