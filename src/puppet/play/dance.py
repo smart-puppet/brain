@@ -72,7 +72,9 @@ def wants_dance(user_text: str, language: str, *, after_dance: bool = False) -> 
   lang = _lang(language)
   now, word, request, comment, refusal = _REQUEST[lang]
   text = (user_text or "").lower()
-  if not text.strip() or re.search(refusal, text) or re.search(comment, text):
+  if not text.strip() or len(text.split()) > 12:
+    return False  # a request is short; a long sentence is talk the robot overhears
+  if re.search(refusal, text) or re.search(comment, text):
     return False
   if re.search(now, text) or (re.search(word, text) and re.search(request, text)):
     return True

@@ -32,13 +32,16 @@ logger = logging.getLogger(__name__)
 
 # A phrase "♪<id>" in a reply is played from the recording instead of spoken.
 CLIP_MARK = "\u266a"
+MAX_REQUEST_WORDS = 12
 _CHUNK_S = 1.0
 
 # (sung to the child, about a song, request words, talking about a past song)
 _REQUEST = {
   "de": (
     r"\bsing\b|\b(du|mir|uns|elmo)\b.*\b(singst|singen|vorsingen)\b|\b(singst|singen|vorsingen)\b.*\b(du|mir|uns|elmo)\b",
-    r"\blied\w*\b",
+    # "ein Lied", "noch ein neues Lied", "ein Lied singen": a song to be sung,
+    # not "mein Lied" in somebody's conversation.
+    r"\b(ein|eins|nächste[sn]?|anderes|neues)\s+(\w+\s+)?lied\w*\b|\blied\w*\s+(vor)?(singen|hören)\b",
     r"\b(sing\w*|vorsing\w*|noch|nochmal|möchte\w*|will|willst|kannst|kennst|bitte|hören|anderes)\b",
     r"\b(war|waren|gefallen|gefällt|mochte|mag|fand|gesungen)\b",
   ),
@@ -185,6 +188,8 @@ class SongLibrary:
     lang = self.language if self.language in _REQUEST else "en"
     sing, song, request, comment = _REQUEST[lang]
     text = (user_text or "").lower()
+    if len(text.split()) > MAX_REQUEST_WORDS:
+      return False  # a request is short; a long sentence is talk the robot overhears
     if re.search(_NO[lang], text) or re.search(comment, text):
       return False
     if re.search(sing, text) or (re.search(song, text) and re.search(request, text)):

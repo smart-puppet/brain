@@ -60,6 +60,11 @@ def test_asking_for_a_song() -> None:
     "Singst du mir was vor?",
     "Ich will ein Lied hören.",
     "Noch ein Lied, bitte!",
+    # asked on the robot, 23 Dec
+    "Elmo, kannst du mir bitte ein Lied vorsingen?",
+    "Elmo, Mia möchte, dass du ihr noch ein Lied vorsingst.",
+    "Hey, wo kannst du mir bitte ein neues Lied?",
+    "Super, kannst du singen?",
   ):
     assert library.wants_song(text), text
   for text in (
@@ -68,6 +73,10 @@ def test_asking_for_a_song() -> None:
     "Wir haben heute gesungen.",
     "Nein, nicht singen!",
     "Erzähl mir eine Geschichte!",
+    # overheard on the robot, 23 Dec: it started a song
+    "Und wenn es zästchen? Na mein Lied, was du den Spiegel kannst zuhause haben.",
+    "Na mein Lied kannst du haben.",
+    "Und dann haben wir alle zusammen im Garten gesessen und noch ein Lied gesungen und gelacht",
   ):
     assert not library.wants_song(text), text
 
