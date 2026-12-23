@@ -32,3 +32,15 @@ def fix_interjections(text: str, language: str) -> str:
       lambda m, spoken=spoken: spoken if m.group(0)[0].isupper() else spoken.lower(), text
     )
   return text
+
+
+def respell(text: str, pronounce: dict[str, str] | None) -> str:
+  """Replace words the voice mispronounces with a spelling it gets right.
+
+  ``pronounce`` maps the word as written to the spelling to speak, e.g. a
+  French first name for a German voice (profile key ``tts_pronounce``).
+  """
+  for written, spoken in (pronounce or {}).items():
+    if written:
+      text = re.sub(rf"(?<!\w){re.escape(written)}(?!\w)", spoken, text, flags=re.IGNORECASE)
+  return text

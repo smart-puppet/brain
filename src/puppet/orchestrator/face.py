@@ -113,3 +113,37 @@ def plan_face_turn(
     return FaceDecision(0.0, "doa", f"within deadband ({doa.error_deg:+.0f}°)")
   turn = max(-max_turn_deg, min(max_turn_deg, doa.error_deg))
   return FaceDecision(turn, "doa", f"voice at {doa.error_deg:+.0f}°")
+
+
+def search_headings(
+  voice_deg: float,
+  *,
+  step_deg: float = 45.0,
+  extra_looks: int = 2,
+  limit_deg: float = 140.0,
+  camera_hfov_deg: float = 62.0,
+  front_seen: bool = False,
+) -> list[float]:
+  """Headings to look at for the speaker, relative to where the robot stood.
+
+  First where the voice came from. The voice direction is only rough, so if
+  nobody is there: one camera step further out on that side, then one step back
+  toward the front. Headings stay within ``limit_deg``; a heading whose view
+  the camera has already covered is skipped.
+  """
+  side = 1.0 if voice_deg >= 0 else -1.0
+  wanted = [voice_deg, voice_deg + side * step_deg, voice_deg - side * step_deg]
+  half_view = camera_hfov_deg / 2.0
+
+  def clip(heading: float) -> float:
+    return max(-limit_deg, min(limit_deg, heading))
+
+  out = [clip(wanted[0])]
+  for heading in wanted[1 : 1 + max(0, extra_looks)]:
+    heading = clip(heading)
+    if front_seen and abs(heading) < half_view:
+      continue  # the camera already looked there before the robot turned
+    if any(abs(heading - other) < half_view / 2.0 for other in out):
+      continue  # nearly the same picture as an earlier look
+    out.append(heading)
+  return out

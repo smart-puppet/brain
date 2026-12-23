@@ -23,7 +23,7 @@ from puppet.tts.alignments import (
   word_cues_from_alignments,
 )
 from puppet.tts.base import TtsBackend
-from puppet.tts.interjections import fix_interjections
+from puppet.tts.interjections import fix_interjections, respell
 from puppet.tts.types import TtsChunk
 
 logger = logging.getLogger(__name__)
@@ -107,8 +107,10 @@ class PiperTts(TtsBackend):
     mouth_timing: MouthTiming | None = None,
     mouth_mode: str = "word",
     mouth_granularity: MouthGranularity = "word",
+    pronounce: dict[str, str] | None = None,
   ) -> None:
     self._speaker_id = speaker_id
+    self._pronounce = {str(k): str(v) for k, v in (pronounce or {}).items()}
     self._speed = float(speed)
     # noise_w drives VITS' stochastic duration predictor: lower = steadier rhythm.
     self._custom_noise = noise_w is not None or noise_scale is not None
@@ -158,9 +160,13 @@ class PiperTts(TtsBackend):
       return int(cfg.get("audio", {}).get("sample_rate", 22050))
     return int(getattr(self._voice.config, "sample_rate", 22050))
 
+  @property
+  def pronounce(self) -> dict[str, str]:
+    return dict(self._pronounce)
+
   def synthesize_stream(self, text: str) -> Iterator[TtsChunk]:
     self._stopped = False
-    text = fix_interjections(text.strip(), self._espeak_voice)
+    text = fix_interjections(respell(text.strip(), self._pronounce), self._espeak_voice)
     if not text:
       return
 
@@ -294,7 +300,10 @@ def create_tts(config: dict[str, Any]) -> TtsBackend:
     mouth_timing=MouthTiming.from_config(config),
     mouth_mode=mouth_mode,
     mouth_granularity=mouth_granularity,
+    pronounce=tts_cfg.get("pronounce"),
   )
+  if tts.pronounce:
+    logger.info("TTS respells: %s", ", ".join(f"{k} -> {v}" for k, v in tts.pronounce.items()))
   if tts_cfg.get("warmup", True):
     tts.warmup(text=str(tts_cfg.get("warmup_text", ".")))
   return tts

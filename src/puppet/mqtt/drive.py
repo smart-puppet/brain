@@ -110,9 +110,15 @@ class DriveClient:
       return {"ok": False, "error": str(exc)}
     return {"ok": True, "estop": True}
 
-  def turn_by(self, error_deg: float, *, source: str = "doa") -> dict[str, Any]:
-    """One-shot turn by a signed angle (positive = right), capped at max_turn_deg."""
-    turn_deg = min(abs(float(error_deg)), self.max_turn_deg)
+  def turn_by(
+    self, error_deg: float, *, source: str = "doa", limit_deg: float | None = None
+  ) -> dict[str, Any]:
+    """One-shot turn by a signed angle (positive = right), capped at max_turn_deg.
+
+    ``limit_deg`` replaces the cap (the way back from a search can be longer).
+    """
+    cap = self.max_turn_deg if limit_deg is None else float(limit_deg)
+    turn_deg = min(abs(float(error_deg)), cap)
     if turn_deg <= 0:
       return {"ok": True, "skipped": True, "error_deg": float(error_deg)}
     dur_ms = max(80, int(round(turn_deg * self.ms_per_deg)))

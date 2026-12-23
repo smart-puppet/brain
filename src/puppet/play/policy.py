@@ -32,10 +32,18 @@ class PlayConfig:
   seek_turn_speed: int = 125
   turn_dur_ms: int = 280
   search_turn_dur_ms: int = 500
+  # A look-around step also covers at least this angle (the camera sees 62°).
+  # With a slow turn speed the fixed pulse above is only ~20°, and a full look
+  # took close to half a minute.
+  search_turn_deg: int = 40
+  search_turn_max_ms: int = 1200
   search_turn_ticks: int = 1
   search_forward_ticks: int = 12
   search_forward_dur_ms: int = 900
   lost_ticks_max: int = 2
+  # A person standing right at the robot fills the frame and the detector drops
+  # them now and then: wait this many frames before searching for them.
+  close_lost_ticks_max: int = 4
   found_m: float = 2.0
   seek_giveup_ticks: int = 240
   seek_giveup_s: float = 180.0
@@ -83,6 +91,8 @@ class PlayMemory:
   committed_dir: str = ""
   had_person: bool = False
   last_person_side: str = ""
+  last_person_m: Optional[float] = None
+  close_lost_ticks: int = 0
   search_phase: str = ""
   spun_ms: int = 0
   last_roll_dir: str = ""
@@ -292,6 +302,18 @@ def plan_follow(
   center_m = _finite_m(sectors.get("center"))
 
   if person is None:
+    # Last seen within arm's reach and something is still that close: the
+    # child has not left, the detector lost them. Turning now would spin away.
+    if (
+      mem.had_person
+      and mem.last_person_m is not None
+      and mem.last_person_m <= cfg.follow_stop_m
+      and closest_m is not None
+      and closest_m <= cfg.follow_stop_m
+    ):
+      mem.close_lost_ticks += 1
+      if mem.close_lost_ticks <= max(0, cfg.close_lost_ticks_max):
+        return DriveNudge("idle", reason="close")
     # Close legs often drop the box while the child is still in front.
     # If they walked off left/right, turn that way — do not stand still.
     exited = mem.last_person_side in ("left", "right")
@@ -315,7 +337,9 @@ def plan_follow(
   mem.had_person = True
   mem.search_phase = ""
   mem.spun_ms = 0
+  mem.close_lost_ticks = 0
   person_m = _finite_m(person.get("dist_m"))
+  mem.last_person_m = person_m
   raw_cx = person.get("cx")
   cx: Optional[float] = None
   if isinstance(raw_cx, (int, float)) and raw_cx == raw_cx:
@@ -336,7 +360,9 @@ def plan_follow(
     mem.last_person_side = "center"
   _clear_stuck(mem)
 
-  if person_m is not None and person_m <= cfg.follow_stop_m:
+  # Close enough: stay put, but keep facing a person who is off to one side
+  # (otherwise they slip out of the frame and the search starts turning).
+  if person_m is not None and person_m <= cfg.follow_stop_m and bearing == "center":
     return DriveNudge("idle", reason="close", person=person)
 
   if bearing in ("left", "right"):
@@ -354,6 +380,9 @@ def plan_follow(
       reason="turn_to_person",
       person=person,
     )
+
+  if person_m is not None and person_m <= cfg.follow_stop_m:
+    return DriveNudge("idle", reason="close", person=person)
 
   if _blocked_ahead_of_person(
     person_m=person_m,
@@ -385,6 +414,12 @@ def plan_follow(
     reason="approach",
     person=person,
   )
+
+
+def _search_step_ms(cfg: PlayConfig) -> int:
+  """Duration of one look-around turn."""
+  by_angle = int(cfg.search_turn_deg) * max(1, int(cfg.turn_ms_per_deg))
+  return max(80, min(max(int(cfg.search_turn_dur_ms), by_angle), int(cfg.search_turn_max_ms)))
 
 
 def _spin_target_ms(cfg: PlayConfig, deg: int) -> int:
@@ -447,7 +482,7 @@ def _plan_lost(
     return DriveNudge("idle", reason="nofollow")
   target_ms = recover_ms if mem.search_phase == "recover" else spin_ms
   remaining = max(80, target_ms - mem.spun_ms)
-  dur = min(max(80, int(cfg.search_turn_dur_ms)), remaining)
+  dur = min(_search_step_ms(cfg), remaining)
   mem.spun_ms += dur
   return DriveNudge(
     mem.search_dir,
@@ -695,7 +730,7 @@ def _end_seek_chase(mem: PlayMemory) -> None:
 
 def _seek_spin_nudge(mem: PlayMemory, cfg: PlayConfig, *, target_ms: int, reason: str) -> DriveNudge:
   remaining = max(80, target_ms - mem.spun_ms)
-  dur = min(max(80, int(cfg.search_turn_dur_ms)), remaining)
+  dur = min(_search_step_ms(cfg), remaining)
   mem.spun_ms += dur
   return DriveNudge(
     mem.search_dir,

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from puppet.tts.interjections import fix_interjections
+from puppet.tts.interjections import fix_interjections, respell
 
 
 @pytest.mark.parametrize(
@@ -36,3 +36,11 @@ def test_ordinary_german_is_left_alone(text: str) -> None:
 def test_other_languages_pass_through() -> None:
   assert fix_interjections("Wow! Haha!", "en-us") == "Wow! Haha!"
   assert fix_interjections("Ooh là là !", "fr") == "Ooh là là !"
+
+
+def test_respell_replaces_whole_words_only() -> None:
+  pronounce = {"Mia": "Mija", "Zoé": "Zoe"}
+  assert respell("Hallo Mia! Mia, komm. Zoé auch.", pronounce) == "Hallo Mija! Mija, komm. Zoe auch."
+  assert respell("Miau, sagt die Katze.", pronounce) == "Miau, sagt die Katze."
+  assert respell("Hallo mia!", pronounce) == "Hallo Mija!"
+  assert respell("Hallo Mia!", None) == "Hallo Mia!"

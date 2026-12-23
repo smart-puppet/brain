@@ -68,6 +68,10 @@ class PlaySupervisor:
     self._lock = threading.Lock()
     self._mode = "idle"
     self._mem = PlayMemory()
+    # Turn just commanded as (duration ms, yaw before): measured against the gyro
+    # at the next tick, so "look all the way round" really is a full turn.
+    self._pending_turn: Optional[tuple[int, float]] = None
+    self._turn_calibrated = False
     self._thread: Optional[threading.Thread] = None
     self._stop = threading.Event()
     self._last_cmd: Optional[str] = None
@@ -268,6 +272,39 @@ class PlaySupervisor:
     self._drive.idle()
     self._last_cmd = "idle"
 
+  def _calibrate_turn(self, pose) -> None:
+    """Learn how long the chassis takes per degree from the last turn and the gyro.
+
+    The look-around and the turn-to-person durations are computed from
+    ``turn_ms_per_deg``. Its configured value is for one speed; the speeds are
+    set on the HMI, so with a slow setting a "full turn" stopped after a third
+    of the circle and reported that nobody was there.
+    """
+    pending, self._pending_turn = self._pending_turn, None
+    if pending is None or not getattr(pose, "live", False):
+      return
+    dur_ms, yaw_before = pending
+    turned = abs(((float(pose.yaw_deg) - yaw_before + 180.0) % 360.0) - 180.0)
+    if dur_ms < 150 or turned < 5.0:
+      return  # too small to measure, or the wheels were blocked
+    observed = dur_ms / turned
+    if not 3.0 <= observed <= 80.0:
+      return
+    with self._lock:
+      old = float(self.cfg.turn_ms_per_deg)
+      value = observed if not self._turn_calibrated else 0.6 * old + 0.4 * observed
+      self._turn_calibrated = True
+      self.cfg.turn_ms_per_deg = max(1, int(round(value)))
+      new = self.cfg.turn_ms_per_deg
+    if abs(new - old) >= 2:
+      logger.info(
+        "Play turn calibration: %d ms turned %.0f° → %d ms per degree (was %d)",
+        dur_ms,
+        turned,
+        new,
+        int(old),
+      )
+
   def _apply(self, nudge) -> None:
     if nudge.cmd == "idle":
       self._idle()
@@ -353,6 +390,7 @@ class PlaySupervisor:
         except Exception:
           heading_error_deg = None
       odom_pose = self._odom.pose()
+      self._calibrate_turn(odom_pose)
       nudge = plan(
         mode_now,
         result,
@@ -399,6 +437,13 @@ class PlaySupervisor:
           "live" if exp.get("odom_live") else "dr",
         )
       self._apply(nudge)
+      if (
+        nudge.cmd in ("turn_left", "turn_right")
+        and nudge.dur_ms > 0
+        and self.allow_motion
+        and getattr(odom_pose, "live", False)
+      ):
+        self._pending_turn = (int(nudge.dur_ms), float(odom_pose.yaw_deg))
       self._publish_status()
       if nudge.reason in ("found", "giveup", "nofollow"):
         self.set_mode("idle", announce=False)

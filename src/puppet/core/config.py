@@ -339,6 +339,8 @@ def apply_language_profile(config: dict[str, Any]) -> dict[str, Any]:
   for key in ("speed", "noise_w", "noise_scale", "sentence_pause_ms", "clause_pause_ms"):
     if f"tts_{key}" in profile:
       config["tts"][key] = float(profile[f"tts_{key}"])
+  if isinstance(profile.get("tts_pronounce"), dict):
+    config["tts"]["pronounce"] = {str(k): str(v) for k, v in profile["tts_pronounce"].items()}
   if "system_prompt" in profile:
     config["llm"]["system_prompt"] = profile["system_prompt"].strip()
   if "memory_enabled" in profile:

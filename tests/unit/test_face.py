@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from puppet.orchestrator.face import doa_estimate, person_bearing_deg, plan_face_turn
+from puppet.orchestrator.face import (
+  doa_estimate,
+  person_bearing_deg,
+  plan_face_turn,
+  search_headings,
+)
 
 
 def test_doa_estimate_reports_signed_error_and_agreement() -> None:
@@ -100,3 +105,19 @@ def test_visible_person_overrides_rear_voice() -> None:
   centered = plan_face_turn(doa=rear, person_bearing=3.0)
   assert centered.turn_deg == 0.0
   assert centered.source == "vision"
+
+
+def test_search_looks_at_the_voice_first_then_further_out_then_back_toward_the_front() -> None:
+  assert search_headings(60.0) == [60.0, 105.0, 15.0]
+  assert search_headings(-90.0) == [-90.0, -135.0, -45.0]
+
+
+def test_search_skips_what_the_camera_already_saw_before_turning() -> None:
+  assert search_headings(60.0, front_seen=True) == [60.0, 105.0]
+  assert search_headings(-30.0, front_seen=True) == [-30.0, -75.0]
+
+
+def test_search_stays_within_its_limit_and_can_be_switched_off() -> None:
+  assert search_headings(110.0, limit_deg=140.0) == [110.0, 140.0, 65.0]
+  assert search_headings(135.0, limit_deg=140.0) == [135.0, 90.0]  # 180 clips onto the first look
+  assert search_headings(60.0, extra_looks=0) == [60.0]

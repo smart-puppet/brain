@@ -80,9 +80,26 @@ SITE_PACKAGES="$("$PYTHON" -c 'import site; print(site.getsitepackages()[0])')"
 LIB_DEST="$SITE_PACKAGES/puppet_whisper_libs"
 mkdir -p "$LIB_DEST"
 
+# A running brain has these libraries mapped. Copying over them in place crashes
+# it at its next transcription (SIGSEGV), so: leave an identical file alone, and
+# replace a changed one by renaming a fresh copy over it (the running process
+# keeps the old file until it restarts).
+install_lib() {
+  local src="$1" dst="$2/$(basename "$1")"
+  if [[ ! -L "$src" && -f "$dst" && ! -L "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  if [[ -L "$src" && -L "$dst" && "$(readlink "$src")" == "$(readlink "$dst")" ]]; then
+    return 0
+  fi
+  cp -a "$src" "$dst.new.$$"
+  mv -f "$dst.new.$$" "$dst"
+  echo "installed $(basename "$dst")"
+}
+
 for lib in "$WHISPER_BUILD"/bin/libwhisper.so* "$WHISPER_BUILD"/bin/libggml*.so*; do
   if [[ -e "$lib" ]]; then
-    cp -av "$lib" "$LIB_DEST/"
+    install_lib "$lib" "$LIB_DEST"
   fi
 done
 
@@ -91,7 +108,7 @@ if [[ -z "$MODULE" ]]; then
   echo "puppet_whisper module not found in $BINDING_BUILD" >&2
   exit 1
 fi
-cp -v "$MODULE" "$SITE_PACKAGES/"
+install_lib "$MODULE" "$SITE_PACKAGES"
 
 "$PYTHON" -c "import puppet_whisper; print('puppet_whisper OK')"
 echo "Done."

@@ -68,11 +68,14 @@ def test_numbered_overlay_de_2_is_selectable(tmp_path: Path) -> None:
   )
   (overlay / "de_2.yaml").write_text(
     "label: Deutsch Mia\nstt_language: de-DE\nsystem_prompt: Mia\n"
+    "child_age: 4\ntts_pronounce:\n  Mia: Mija\n"
   )
   (config_dir / "language.active").write_text("de_2\n")
   cfg = load_config(config_dir)
   assert cfg["language"]["active"] == "de_2"
   assert cfg["llm"]["system_prompt"] == "Mia"
+  assert cfg["tts"]["pronounce"] == {"Mia": "Mija"}
+  assert cfg["stories"]["age"] == 4
   ids = [p["id"] for p in list_language_profiles(config_dir)]
   assert ids == ["de_1", "de_2"]
   assert list_language_profiles(config_dir)[1]["overlay"] is True

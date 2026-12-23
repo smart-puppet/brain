@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from typing import Iterator
 
@@ -1466,8 +1467,14 @@ class _FakeDrive:
   def __init__(self) -> None:
     self.turns: list[tuple[float, str]] = []
 
-  def turn_by(self, error_deg: float, *, source: str = "doa") -> dict:
-    self.turns.append((error_deg, source))
+  def turn_by(self, error_deg: float, *, source: str = "doa", limit_deg: float | None = None) -> dict:
+    cap = self.max_turn_deg if limit_deg is None else limit_deg
+    turned = max(-cap, min(cap, error_deg))
+    self.turns.append((round(turned, 1), source))
+    return {"ok": True, "dur": 0}
+
+  def idle(self) -> dict:
+    self.turns.append((0.0, "idle"))
     return {"ok": True}
 
 
@@ -1802,39 +1809,91 @@ def test_reply_is_not_held_forever_by_speech_that_never_stops() -> None:
   assert orch.conversation.messages[-2].content == "Elmo, kannst du mir"
 
 
-def test_camera_centres_on_the_person_after_a_voice_guided_turn() -> None:
-  orch, drive = _face_orch([148, 152, 150])  # +90 deg: at the robot's side, out of camera view
-  drive.ms_per_deg = 0
-  scene = _FakeFaceScene({}, age_s=30.0, after_turn={"objects": [{"label": "person", "cx": 0.5, "dist_m": 1.2}]})
-  orch._face_scene = scene
+class _SearchCamera:
+  """One picture per look; `person_at_look` says at which look a person shows up."""
 
-  def turn_by(error_deg: float, *, source: str = "doa") -> dict:
-    drive.turns.append((error_deg, source))
-    return {"ok": True, "dur": 0}
+  def __init__(self, person_at_look: int | None, cx: float = 0.5) -> None:
+    self.looks = 0
+    self._person_at_look = person_at_look
+    self._cx = cx
 
-  drive.turn_by = turn_by  # type: ignore[method-assign]
+  def scene_age_s(self) -> float:
+    return 30.0  # nothing fresh from before the turn
+
+  def latest_scene(self) -> dict:
+    return {}
+
+  def request_capture(self, **_kwargs) -> dict:
+    self.looks += 1
+    if self.looks == self._person_at_look:
+      return {"ok": True, "objects": [{"label": "person", "cx": self._cx, "dist_m": 1.2}]}
+    return {"ok": True, "objects": []}
+
+
+def _search_orch(doa_samples: list[int], camera: _SearchCamera) -> tuple[Orchestrator, _FakeDrive]:
+  orch, drive = _face_orch(doa_samples)
+  drive.max_turn_deg = 110.0
+  orch._face_scene = camera  # type: ignore[assignment]
+  return orch, drive
+
+
+def _run_search(orch: Orchestrator) -> None:
   orch._maybe_face_speaker()
-  orch._face_glimpse_thread.join(timeout=2.0)
-
-  assert drive.turns[0] == (60.0, "doa")  # capped voice-guided turn
-  assert drive.turns[1] == (15.5, "vision")  # then the camera sees the person and centres
-  assert scene.captures == 1
+  assert orch._face_search_thread is not None
+  orch._face_search_thread.join(timeout=5.0)
+  assert not orch._face_search_running()
 
 
-def test_no_correction_when_nobody_is_in_view_after_the_turn() -> None:
-  orch, drive = _face_orch([148, 152, 150])
-  scene = _FakeFaceScene({}, age_s=30.0, after_turn={"objects": []})
-  orch._face_scene = scene
+def test_speaker_found_where_the_voice_came_from_is_centred() -> None:
+  camera = _SearchCamera(person_at_look=1, cx=0.5)
+  orch, drive = _search_orch([118, 122, 120], camera)  # voice at +60 deg
+  _run_search(orch)
+  assert drive.turns == [(60.0, "doa"), (15.5, "vision")]
+  assert camera.looks == 1
 
-  def turn_by(error_deg: float, *, source: str = "doa") -> dict:
-    drive.turns.append((error_deg, source))
-    return {"ok": True, "dur": 0}
 
-  drive.turn_by = turn_by  # type: ignore[method-assign]
+def test_nobody_at_the_voice_direction_then_found_one_step_further_out() -> None:
+  camera = _SearchCamera(person_at_look=2, cx=-0.4)
+  orch, drive = _search_orch([118, 122, 120], camera)
+  _run_search(orch)
+  assert drive.turns == [(60.0, "doa"), (45.0, "search"), (-12.4, "vision")]
+  assert camera.looks == 2
+
+
+def test_nobody_found_anywhere_turns_back_to_where_the_robot_stood() -> None:
+  camera = _SearchCamera(person_at_look=None)
+  orch, drive = _search_orch([118, 122, 120], camera)
+  _run_search(orch)
+  # +60 (voice), +45 further out (105), back toward the front (15), then home.
+  assert drive.turns == [(60.0, "doa"), (45.0, "search"), (-90.0, "search"), (-15.0, "return")]
+  assert camera.looks == 3
+  assert sum(turn for turn, _ in drive.turns) == 0.0
+
+
+def test_a_new_voice_direction_is_ignored_while_the_search_is_running() -> None:
+  camera = _SearchCamera(person_at_look=None)
+  orch, drive = _search_orch([118, 122, 120], camera)
+  orch._face_search_cancel.clear()
+  orch._face_search_thread = threading.Thread(target=lambda: time.sleep(0.3), daemon=True)
+  orch._face_search_thread.start()
+  orch._respeaker_doa._utterance_samples = [28, 32, 30]
   orch._maybe_face_speaker()
-  orch._face_glimpse_thread.join(timeout=2.0)
+  assert drive.turns == []
+  orch._face_search_thread.join()
 
-  assert drive.turns == [(60.0, "doa")]
+
+def test_stop_ends_the_search_where_the_robot_is() -> None:
+  camera = _SearchCamera(person_at_look=None)
+  orch, drive = _search_orch([118, 122, 120], camera)
+  orch._face_search_thread = threading.Thread(target=lambda: time.sleep(0.3), daemon=True)
+  orch._face_search_thread.start()
+  orch._set_state(PipelineState.LISTENING)
+  orch.conversation.draft_user = "Stopp!"
+  orch._start_generation()
+  assert orch._face_search_cancel.is_set()
+  assert drive.turns == [(0.0, "idle")]
+  orch._face_search_thread.join()
+  _wait_for_generation(orch)
 
 
 def _listening_orch_with_start_event() -> tuple[Orchestrator, FakeStt]:
@@ -1866,3 +1925,21 @@ def test_ordinary_speech_start_begins_a_clean_utterance() -> None:
   orch._handle_audio_chunk(np.full(320, 0.05, dtype=np.float32), 16000)
 
   assert stt.reset_calls == resets + 1
+
+
+def test_face_the_speaker_is_left_to_the_play_supervisor_while_following() -> None:
+  orch, drive = _face_orch([148, 152, 150])
+
+  class _Play:
+    mode = "follow"
+    allow_motion = True
+
+    def set_mode(self, mode: str) -> None:
+      self.mode = mode
+
+  orch._play = _Play()  # type: ignore[assignment]
+  orch._set_state(PipelineState.LISTENING)
+  orch.conversation.draft_user = "Wo bist du?"
+  orch._start_generation()
+  _wait_for_generation(orch)
+  assert drive.turns == []

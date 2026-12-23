@@ -28,7 +28,12 @@ from puppet.core.events import EventBus
 from puppet.core.types import Conversation, PipelineState, TranscriptSegment
 from puppet.llm.base import LlmBackend
 from puppet.llm import create_llm
-from puppet.orchestrator.face import doa_estimate, person_bearing_deg, plan_face_turn
+from puppet.orchestrator.face import (
+  doa_estimate,
+  person_bearing_deg,
+  plan_face_turn,
+  search_headings,
+)
 from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
 from puppet.orchestrator.turns import looks_incomplete
@@ -396,6 +401,13 @@ class Orchestrator:
     )
     self._face_scene = None
     self._face_glimpse_thread: threading.Thread | None = None
+    self._face_search_thread: threading.Thread | None = None
+    self._face_search_cancel = threading.Event()
+    self._face_moving_until = 0.0
+    self._face_search_step_deg = float(rs_cfg.get("face_search_step_deg", 45))
+    self._face_search_looks = int(rs_cfg.get("face_search_looks", 2))
+    self._face_search_limit_deg = float(rs_cfg.get("face_search_limit_deg", 140))
+    self._face_search_return = bool(rs_cfg.get("face_search_return", True))
     if self._drive is not None and bool(rs_cfg.get("face_use_vision", False)) and mqtt_cfg:
       try:
         from puppet.mqtt.scene import SceneIngest
@@ -1562,6 +1574,14 @@ class Orchestrator:
     ):
       logger.info("Play → idle (user asked to stop)")
       self._play.set_mode("idle")
+    elif self._play is not None and self._play.mode in ("follow", "seek"):
+      # The play supervisor has the wheels (and uses the voice direction to
+      # search); a second turn toward the speaker fights it.
+      logger.debug("Face skip: %s mode is driving", self._play.mode)
+    elif self._face_search_running() and user_asked_to_stop(prompt):
+      self._cancel_face_search("asked to stop")
+      if self._drive is not None:
+        self._drive.idle()
     else:
       self._maybe_face_speaker()
     self._prepare_llm_scene_cache()
@@ -1894,6 +1914,10 @@ class Orchestrator:
     ingest = self._face_scene
     if ingest is None or self._drive is None:
       return
+    if self._play is not None and self._play.mode in ("follow", "seek"):
+      return  # scenes are streaming for the play mode; a second request would collide
+    if self._face_search_running():
+      return
     if ingest.scene_age_s() <= self._face_vision_max_age_s:
       return
     thread = self._face_glimpse_thread
@@ -1910,35 +1934,99 @@ class Orchestrator:
     )
     self._face_glimpse_thread.start()
 
-  def _center_on_person_after_turn(self, turn_ms: int) -> None:
-    """The voice gives a rough direction; once turned, the camera centres on who is there."""
+  def _face_turn(self, deg: float, *, source: str, limit_deg: float | None = None) -> dict:
+    """Turn the chassis and remember until when pictures show the old direction."""
+    assert self._drive is not None
+    result = self._drive.turn_by(deg, source=source, limit_deg=limit_deg)
+    if result.get("ok"):
+      self._face_moving_until = time.monotonic() + float(result.get("dur", 0)) / 1000.0
+    return result
+
+  def _face_scene_is_current(self, ingest) -> bool:
+    """Taken recently, and after the chassis last turned."""
+    age = ingest.scene_age_s()
+    return age <= self._face_vision_max_age_s and time.monotonic() - age >= self._face_moving_until
+
+  def _face_search_running(self) -> bool:
+    thread = self._face_search_thread
+    return thread is not None and thread.is_alive()
+
+  def _cancel_face_search(self, reason: str) -> None:
+    if self._face_search_running():
+      logger.info("Face search stopped: %s", reason)
+      self._face_search_cancel.set()
+
+  def _look_for_speaker(self, voice_deg: float, turn_ms: int, *, front_seen: bool) -> None:
+    """After turning to where the voice came from: is the speaker there?
+
+    The microphone array only gives a rough direction. The camera looks there;
+    if it sees nobody it looks one step further out and one step back toward
+    the front. A person found is centred. If nobody is found, the robot turns
+    back to where it stood: better than staring at a wall.
+    """
     ingest = self._face_scene
     drive = self._drive
-    if ingest is None or drive is None:
+    if ingest is None or drive is None or self._face_search_running():
       return
-    thread = self._face_glimpse_thread
-    if thread is not None and thread.is_alive():
-      return
-
-    def _check() -> None:
-      time.sleep(turn_ms / 1000.0 + 0.25)  # chassis at rest: no motion blur
-      result = ingest.request_capture(timeout_s=self._face_vision_timeout_s)
-      if not result.get("ok"):
-        logger.debug("Face check failed: %s", result.get("error"))
-        return
-      bearing = person_bearing_deg(result, camera_hfov_deg=self._face_camera_hfov_deg)
-      if bearing is None:
-        logger.info("Face check: nobody in view after the turn")
-      elif abs(bearing) < self._face_vision_deadband_deg:
-        logger.info("Face check: person centred (%+.0f°)", bearing)
-      else:
-        logger.info("Face check: person at %+.0f° — correcting", bearing)
-        drive.turn_by(bearing, source="vision")
-
-    self._face_glimpse_thread = threading.Thread(
-      target=_check, daemon=True, name="puppet-face-check"
+    headings = search_headings(
+      voice_deg,
+      step_deg=self._face_search_step_deg,
+      extra_looks=self._face_search_looks,
+      limit_deg=self._face_search_limit_deg,
+      camera_hfov_deg=self._face_camera_hfov_deg,
+      front_seen=front_seen,
     )
-    self._face_glimpse_thread.start()
+    cancel = self._face_search_cancel
+    cancel.clear()
+
+    def _stopped() -> bool:
+      play = self._play
+      return cancel.is_set() or (play is not None and play.mode in ("follow", "seek"))
+
+    def _search() -> None:
+      heading = voice_deg  # commanded so far, relative to where the robot stood
+      wait_s = turn_ms / 1000.0
+      for look in headings:
+        if abs(look - heading) > 1e-6:
+          if _stopped():
+            return
+          moved = self._face_turn(look - heading, source="search", limit_deg=360.0)
+          if not moved.get("ok"):
+            return
+          wait_s = float(moved.get("dur", 0)) / 1000.0
+          heading = look
+        # Chassis at rest before the picture: no motion blur.
+        if cancel.wait(wait_s + 0.25) or _stopped():
+          return
+        result = ingest.request_capture(timeout_s=self._face_vision_timeout_s)
+        if not result.get("ok"):
+          logger.info("Face search: no picture at %+.0f° (%s)", look, result.get("error"))
+          continue
+        bearing = person_bearing_deg(result, camera_hfov_deg=self._face_camera_hfov_deg)
+        if bearing is None:
+          logger.info("Face search: nobody at %+.0f°", look)
+          continue
+        if abs(bearing) >= self._face_vision_deadband_deg and not _stopped():
+          self._face_turn(bearing, source="vision")
+        logger.info("Face search: person found at %+.0f° (looked at %+.0f°)", look + bearing, look)
+        return
+      if _stopped():
+        return
+      if self._face_search_return and abs(heading) > 1e-6:
+        logger.info("Face search: nobody found — turning back %+.0f° to where Elmo stood", -heading)
+        self._face_turn(-heading, source="return", limit_deg=360.0)
+      else:
+        logger.info("Face search: nobody found")
+
+    self._face_search_thread = threading.Thread(
+      target=_search, daemon=True, name="puppet-face-search"
+    )
+    self._face_search_thread.start()
+
+  def _face_front_was_seen(self) -> bool:
+    """True when the camera looked straight ahead during this utterance (and so saw nobody)."""
+    candidates = [i for i in (self._face_scene, self._play_scene) if i is not None]
+    return any(self._face_scene_is_current(i) for i in candidates)
 
   def _face_person_bearing(self) -> float | None:
     """Bearing of a person the camera saw during this utterance, if any."""
@@ -1946,7 +2034,7 @@ class Orchestrator:
     if not candidates:
       return None
     ingest = min(candidates, key=lambda item: item.scene_age_s())
-    if ingest.scene_age_s() > self._face_vision_max_age_s:
+    if not self._face_scene_is_current(ingest):
       return None
     return person_bearing_deg(ingest.latest_scene(), camera_hfov_deg=self._face_camera_hfov_deg)
 
@@ -1956,14 +2044,21 @@ class Orchestrator:
       if self._respeaker_doa.enabled:
         self._respeaker_doa.clear_utterance()
       return
+    if self._face_search_running():
+      # Voice directions measured while the chassis turns are meaningless.
+      self._respeaker_doa.clear_utterance()
+      logger.info("Face skip: still looking for the speaker")
+      return
     doa = doa_estimate(
       self._respeaker_doa.take_utterance_samples(),
       front_deg=self._drive.front_deg,
       invert=self._drive.invert,
     )
+    person_bearing = self._face_person_bearing()
+    front_seen = self._face_front_was_seen()
     decision = plan_face_turn(
       doa=doa,
-      person_bearing=self._face_person_bearing(),
+      person_bearing=person_bearing,
       front_sector_deg=self._face_front_sector_deg,
       deadband_deg=self._drive.deadband_deg,
       max_turn_deg=self._drive.max_turn_deg,
@@ -1975,9 +2070,11 @@ class Orchestrator:
       logger.info("Face skip (%s): %s", decision.source, decision.reason)
       return
     logger.info("Face %s: %s", decision.source, decision.reason)
-    result = self._drive.turn_by(decision.turn_deg, source=decision.source)
+    result = self._face_turn(decision.turn_deg, source=decision.source)
     if decision.source == "doa" and result.get("ok"):
-      self._center_on_person_after_turn(int(result.get("dur", 0)))
+      self._look_for_speaker(
+        decision.turn_deg, int(result.get("dur", 0)), front_seen=front_seen
+      )
 
   def _best_scene_ingest(self):
     """Prefer the ingest with the newest robot/nav/scene (play or voice)."""

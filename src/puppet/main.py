@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import logging
 import signal
 import sys
@@ -49,6 +50,8 @@ def _install_shutdown_signals() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+  # A crash in native code (STT, LLM, TTS, USB) otherwise leaves no trace of where it was.
+  faulthandler.enable()
   parser = argparse.ArgumentParser(description="Puppet voice chatbot")
   parser.add_argument(
     "--config",

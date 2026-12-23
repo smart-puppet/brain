@@ -916,3 +916,104 @@ def test_explore_log_odds_clears_phantom_wall_and_plans_around_couch() -> None:
   # Live odom suppresses dead-reckoned nudge drift
   mp2.apply_nudge(type("N", (), {"cmd": "turn_left", "dur_ms": 800, "speed": 120})(), PlayConfig())
   assert mp2.yaw_deg == 0.0
+
+
+def _person(dist: float, cx: float) -> dict:
+  side = "left" if cx < -0.18 else "right" if cx > 0.18 else "center"
+  return {
+    "closest_m": dist - 0.1,
+    "sectors": {"left": 1.4, "center": dist - 0.1, "right": 1.4},
+    "objects": [{"label": "person", "dist_m": dist, "bearing": side, "cx": cx}],
+  }
+
+
+def test_follow_keeps_facing_a_close_person_who_is_off_to_one_side() -> None:
+  cfg = PlayConfig(follow_stop_m=1.5)
+  nudge = plan_follow(_person(0.92, 0.6), PlayMemory(), cfg)
+  assert nudge.cmd == "turn_right"
+  assert nudge.reason == "turn_to_person"
+  assert plan_follow(_person(0.92, 0.05), PlayMemory(), cfg).reason == "close"
+
+
+def test_follow_waits_when_a_close_person_drops_out_of_the_detector() -> None:
+  # Real log: child at 0.92 m to the right, next frame no person but something at 0.7 m.
+  # The search used to start at once and turn right, away from the child, in circles.
+  cfg = PlayConfig(follow_stop_m=1.5, close_lost_ticks_max=4)
+  mem = PlayMemory()
+  plan_follow(_person(0.92, 0.6), mem, cfg)
+  still_there = {"closest_m": 0.7, "sectors": {"left": 0.9, "center": 0.7, "right": 0.9}, "objects": []}
+  for _ in range(4):
+    nudge = plan_follow(still_there, mem, cfg)
+    assert (nudge.cmd, nudge.reason) == ("idle", "close")
+  # Seen again: the wait starts over.
+  assert plan_follow(_person(0.96, 0.0), mem, cfg).reason == "close"
+  assert plan_follow(still_there, mem, cfg).reason == "close"
+
+
+def test_follow_searches_once_the_close_person_has_really_gone() -> None:
+  cfg = PlayConfig(follow_stop_m=1.5, close_lost_ticks_max=2)
+  mem = PlayMemory()
+  plan_follow(_person(0.92, 0.6), mem, cfg)
+  # Nothing near any more: they walked off to the right.
+  gone = {"closest_m": 2.4, "sectors": {"left": 2.4, "center": 2.4, "right": 2.4}, "objects": []}
+  nudge = plan_follow(gone, mem, cfg)
+  assert (nudge.cmd, nudge.reason) == ("turn_right", "recover")
+  # Still something close, but the wait is over after two frames.
+  mem2 = PlayMemory()
+  plan_follow(_person(0.92, 0.6), mem2, cfg)
+  near = {"closest_m": 0.7, "sectors": {"left": 0.9, "center": 0.7, "right": 0.9}, "objects": []}
+  reasons = [plan_follow(near, mem2, cfg).reason for _ in range(3)]
+  assert reasons == ["close", "close", "recover"]
+
+
+def test_look_around_steps_cover_a_camera_view_once_the_turn_rate_is_known() -> None:
+  empty = {"closest_m": 2.5, "sectors": {"left": 2.5, "center": 2.5, "right": 2.5}, "objects": []}
+  # Uncalibrated (8 ms per degree): the configured pulse.
+  assert plan_follow(empty, PlayMemory(), PlayConfig(search_turn_dur_ms=420)).dur_ms == 420
+  # Measured 20 ms per degree: 40 degrees per step, and a full turn takes 7.2 s of turning.
+  cfg = PlayConfig(search_turn_dur_ms=420, turn_ms_per_deg=20)
+  mem = PlayMemory()
+  steps = []
+  while True:
+    nudge = plan_follow(empty, mem, cfg)
+    if nudge.reason == "nofollow":
+      break
+    steps.append(nudge.dur_ms)
+  assert steps[0] == 800
+  assert sum(steps) == 360 * 20
+  assert len(steps) == 9
+
+
+def _turning_supervisor():
+  from puppet.play.odometry import Pose2D
+  from puppet.play.supervisor import PlaySupervisor
+
+  sup = PlaySupervisor.__new__(PlaySupervisor)
+  sup.cfg = PlayConfig(turn_ms_per_deg=8)
+  sup._lock = __import__("threading").Lock()
+  sup._pending_turn = None
+  sup._turn_calibrated = False
+  return sup, Pose2D
+
+
+def test_supervisor_learns_the_turn_rate_from_the_gyro() -> None:
+  sup, Pose2D = _turning_supervisor()
+  sup._pending_turn = (420, 10.0)
+  sup._calibrate_turn(Pose2D(x=0.0, y=0.0, yaw_deg=31.0, live=True, samples=50))  # 21 degrees
+  assert sup.cfg.turn_ms_per_deg == 20
+  assert sup._pending_turn is None
+  # Later measurements are averaged in; wrap-around at ±180 is handled.
+  sup._pending_turn = (800, 170.0)
+  sup._calibrate_turn(Pose2D(x=0.0, y=0.0, yaw_deg=-158.0, live=True, samples=90))  # 32 degrees
+  assert sup.cfg.turn_ms_per_deg == 22
+
+
+def test_supervisor_ignores_turns_it_cannot_measure() -> None:
+  sup, Pose2D = _turning_supervisor()
+  sup._pending_turn = (420, 10.0)
+  sup._calibrate_turn(Pose2D(x=0.0, y=0.0, yaw_deg=31.0, live=False, samples=0))  # no odometry
+  sup._pending_turn = (420, 10.0)
+  sup._calibrate_turn(Pose2D(x=0.0, y=0.0, yaw_deg=11.0, live=True, samples=50))  # wheels blocked
+  sup._pending_turn = (100, 10.0)
+  sup._calibrate_turn(Pose2D(x=0.0, y=0.0, yaw_deg=20.0, live=True, samples=50))  # too short
+  assert sup.cfg.turn_ms_per_deg == 8

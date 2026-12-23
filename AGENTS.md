@@ -45,6 +45,10 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
 
 ## Things that bite
 
+- Never change files under the robot's `.venv` or `build/` while the brain runs
+  and leave it running: restart it right after (`/api/brain/restart`), or it
+  crashes at the next utterance. `scripts/build_whisper.sh` only replaces
+  libraries that changed, by rename, for this reason.
 - `brain/` (persona overlays, memory) and `models/` are gitignored and hold
   personal data. Never commit them.
 - The Eye HMI mic and speaker sliders write PulseAudio volumes that persist

@@ -28,18 +28,25 @@ audio:
     face_speaker: true
     doa_front_deg: 60
     doa_deadband_deg: 25         # skip tiny turns
-    doa_max_turn_deg: 60          # never swing further than this in one turn
+    doa_max_turn_deg: 110         # turn all the way to the voice (within the sector below)
     # The array sits ~80 cm high: a standing adult's voice arrives from above and
     # the azimuth estimate often lands behind the robot (beyond about ±145°).
     # Voice directions outside this sector are ignored (180 = accept everything).
     doa_front_sector_deg: 110
     doa_min_samples: 2            # DoA polls needed before trusting the direction
     doa_min_concentration: 0.5    # share of the polls that must agree on the direction
-    # Camera check (about 0.4 s, eyes already has the models loaded): one capture
-    # when an utterance starts, and one after a voice-guided turn. A person in
-    # view wins over the voice estimate and is centred; the camera sees ±31°, so
-    # someone at the side is still found by voice first.
+    # The camera settles what the voice direction only hints at (about 0.4 s per
+    # picture, eyes already has the models loaded):
+    #  - a person in view when the utterance starts is centred, no voice needed;
+    #  - otherwise the robot turns to the voice, looks, and if nobody is there
+    #    looks face_search_looks more times (one step further out, then one step
+    #    back toward the front). A person found is centred; if nobody is found
+    #    the robot turns back to where it stood.
     face_use_vision: true
+    face_search_step_deg: 45      # camera sees ±31°, so steps overlap
+    face_search_looks: 2          # 0 = only look where the voice came from
+    face_search_limit_deg: 140    # never look further round than this
+    face_search_return: true      # nobody found -> back to the starting direction
     face_vision_max_age_s: 2.5
     face_vision_capture_timeout_s: 2.5
     face_vision_deadband_deg: 8
