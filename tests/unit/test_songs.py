@@ -24,6 +24,14 @@ from test_orchestrator import (
 RATE = 16000
 
 
+_NAMES = {
+  "s01": ("Elmo ist ein Monster", "Alle meine Entchen", ["monster", "monsterlied"]),
+  "s02": ("Kleiner Stern", "Morgen kommt der Weihnachtsmann", ["stern", "sternenlied"]),
+  "s03": ("Kekse, mampf!", "Jingle Bells", ["kekse", "keks", "kekslied"]),
+  "s04": ("Eins, zwei, drei", "This Old Man", ["eins zwei drei", "1 2 3", "zählen"]),
+}
+
+
 def _write_songs(directory: Path, ids: tuple[str, ...] = ("s01", "s02"), seconds: float = 2.5) -> None:
   directory.mkdir(parents=True, exist_ok=True)
   songs = []
@@ -36,7 +44,9 @@ def _write_songs(directory: Path, ids: tuple[str, ...] = ("s01", "s02"), seconds
     songs.append(
       {
         "id": sid,
-        "title": f"Lied {sid}",
+        "title": _NAMES[sid][0],
+        "tune": _NAMES[sid][1],
+        "keywords": _NAMES[sid][2],
         "file": f"{sid}.wav",
         "seconds": seconds,
         "mouth": [[300, 800], [900, 1400], [1900, 2300]],
@@ -154,7 +164,7 @@ def test_song_request_announces_sings_and_remembers(tmp_path: Path) -> None:
   _wait_for_generation(orch)
 
   assert spoken[:2] == ["Oh ja!", "Elmo singt dir ein Lied."]
-  assert spoken[2].startswith("Es heißt: Lied s0")
+  assert spoken[2] in ("Es heißt: Elmo ist ein Monster.", "Es heißt: Kleiner Stern.")
   assert spoken[3] in (CLIP_MARK + "s01", CLIP_MARK + "s02")
   assert spoken[4] == "Hat dir das Lied gefallen?"
   assert json.loads((tmp_path / "songs" / "read_mia.json").read_text())["read"] == [spoken[3][1:]]
@@ -173,3 +183,54 @@ def test_singing_along_does_not_stop_the_song(tmp_path: Path) -> None:
   orch._story_interrupted()  # a cancelled reply forgets the song without counting it
   assert orch._song_being_sung is None
   assert not (tmp_path / "songs" / "read_mia.json").exists()
+
+
+def _four(tmp_path: Path) -> SongLibrary:
+  _write_songs(tmp_path, ids=("s01", "s02", "s03", "s04"))
+  return SongLibrary(tmp_path, language="de-DE", child="mia", rng=random.Random(5))
+
+
+def test_a_song_asked_for_by_name_is_that_song(tmp_path: Path) -> None:
+  library = _four(tmp_path)
+  for text, sid in (
+    ("Sing das Lied mit den Keksen!", "s03"),
+    ("Elmo, das Kekslied!", "s03"),
+    ("Sing Kleiner Stern!", "s02"),
+    ("Kannst du das Sternenlied singen?", "s02"),
+    ("Ich will das Lied mit dem Monster.", "s01"),
+    ("Sing Alle meine Entchen!", "s01"),  # known by its tune
+    ("Sing eins, zwei, drei!", "s04"),
+    ("Sing 1, 2, 3!", "s04"),  # as the recogniser writes it
+  ):
+    assert library.wants_song(text), text
+    for _ in range(3):  # every time, heard before or not
+      song = library.pick(text)
+      assert song.id == sid, text
+      library.mark_sung(song)
+
+
+def test_no_name_means_one_not_heard_yet(tmp_path: Path) -> None:
+  library = _four(tmp_path)
+  for text in ("Sing mir ein Lied!", "Elmo, kannst du singen?", "Sing mein Lieblingslied!", "Noch ein Lied, bitte!"):
+    assert library.find(text) is None, text
+  sung = []
+  for _ in range(4):
+    song = library.pick("Sing mir ein Lied!")
+    library.mark_sung(song)
+    sung.append(song.id)
+  assert sorted(sung) == ["s01", "s02", "s03", "s04"]
+
+
+def test_naming_a_thing_without_asking_for_a_song_starts_nothing(tmp_path: Path) -> None:
+  library = _four(tmp_path)
+  for text in ("Ich habe einen Keks.", "Der Stern ist schön.", "Das Monster ist lieb.", "Eins, zwei, drei!"):
+    assert not library.wants_song(text), text
+
+
+def test_the_same_again(tmp_path: Path) -> None:
+  library = _four(tmp_path)
+  first = library.pick("Sing das Kekslied!")
+  library.mark_sung(first)
+  assert library.pick("Nochmal das Lied!").id == first.id
+  assert library.pick("Das gleiche nochmal!").id == first.id
+  assert library.pick("Noch ein Lied!").id != first.id  # another one

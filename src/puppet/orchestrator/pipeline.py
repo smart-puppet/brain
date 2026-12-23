@@ -228,6 +228,7 @@ class Orchestrator:
     dance_cfg = config.get("dance") or {}
     self._dance_start_delay_s = int(dance_cfg.get("start_delay_ms", 400)) / 1000.0
     self._dance_seconds_without_song = float(dance_cfg.get("seconds_without_song", 8))
+    self._dance_with_songs = bool(dance_cfg.get("with_songs", True))
     self._story_barge_in_hold_s = (
       int((config.get("stories") or {}).get("barge_in_hold_ms", 1000)) / 1000.0
     )
@@ -1651,11 +1652,11 @@ class Orchestrator:
       prompt, language, after_dance=self._last_reply_was_dance
     ):
       self._dance_turn = True
-      self._song_being_sung = self._songs.next_song() if self._songs is not None else None
+      self._song_being_sung = self._songs.pick(prompt) if self._songs is not None else None
     elif self._songs is not None and self._songs.wants_song(
       prompt, previous_reply=previous_reply, after_song=self._last_reply_was_song
     ):
-      self._song_being_sung = self._songs.next_song()
+      self._song_being_sung = self._songs.pick(prompt)
     elif self._stories is not None and self._stories.wants_story(
       prompt, previous_reply=previous_reply, after_story=self._last_reply_was_story
     ):
@@ -1697,6 +1698,16 @@ class Orchestrator:
       self._dancer = create_dancer(self.config, self._drive)
     return self._dancer is not None
 
+  def _dances_to(self, song) -> bool:
+    """Elmo dances to every song he sings, unless the wheels are busy or not allowed."""
+    del song
+    if not (self._dance_turn or self._dance_with_songs) or not self._dance_ready():
+      return False
+    if self._play is not None and self._play.mode != "idle":
+      return False  # following or seeking: the wheels have a job
+    self._cancel_face_search("dancing")
+    return True
+
   def _dance_because_it_said_so(self, spoken: str) -> None:
     """The LLM answered "Elmo tanzt mit dir!": dance, or the puppet is fibbing.
 
@@ -1708,7 +1719,8 @@ class Orchestrator:
       return
     if self._play is not None and self._play.mode != "idle":
       return  # following or seeking: the wheels are busy
-    song = self._songs.next_song() if self._songs is not None else None
+    asked = self.conversation.draft_user
+    song = self._songs.pick(asked) if self._songs is not None else None
     logger.info("Dance: the reply says so%s", f" — {song.title} ({song.id})" if song else "")
     self._cancel_face_search("dancing")
     self._last_reply_was_dance = True
@@ -2569,7 +2581,7 @@ class Orchestrator:
     self._recent_tts_phrases.append(text)
     self._spoken_reply_corpus = f"{self._spoken_reply_corpus} {text}".strip()
     song = self._song_being_sung
-    if self._dance_turn and song is not None and text.startswith(CLIP_MARK) and self._dancer is not None:
+    if song is not None and text.startswith(CLIP_MARK) and self._dances_to(song):
       self._dancer.start(bpm=song.bpm, duration_s=song.seconds, delay_s=self._dance_start_delay_s)
     self._open_playback()
     self._warmup_playback()

@@ -79,6 +79,7 @@ songs:
 # play.allow_motion. Without songs for the language it dances a few seconds.
 dance:
   enabled: true
+  with_songs: true         # dance to every song Elmo sings, not only when asked to dance
   turn_speed: 120          # same as the turn toward the speaker (about 16 ms per degree)
   swing_ms: 220            # half a sway; a full left-right swing is twice this
   shimmy_ms: 110

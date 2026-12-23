@@ -3,11 +3,13 @@
 A language's songs are listed in ``<dir>/songs.<lang>.json``::
 
     {"songs": [{"id": "s01", "title": "...", "file": "s01.wav", "seconds": 24.7,
-                "bpm": 100, "mouth": [[350, 890], ...]}]}
+                "bpm": 100, "tune": "Alle meine Entchen", "keywords": ["monster"],
+                "mouth": [[350, 890], ...]}]}
 
 ``mouth`` holds the times (ms) the jaw is open, one entry per sung syllable.
 The recordings are made offline (elmo-audio/sing); the voice model cannot sing
-live. Each child hears them in random order, none again until all were sung.
+live. A song asked for by name ("das Lied mit den Keksen") is that song; otherwise
+each child hears them in random order, none again until all were sung.
 """
 
 from __future__ import annotations
@@ -58,6 +60,7 @@ _REQUEST = {
     r"\b(was|liked|loved|like|love|sang)\b",
   ),
 }
+_SONG_WORD = {"de": r"lied|sing", "fr": r"chanson|chant", "en": r"song|sing"}
 _YES = {
   "de": r"\b(ja+|jo|au ja|oh ja|okay|ok|gerne?|bitte|klar|unbedingt|mach|los)\b",
   "fr": r"\b(oui+|ouais|d'accord|ok|okay|volontiers|vas-y|s'il te pla[iî]t)\b",
@@ -90,6 +93,25 @@ _SUMMARY = {
 }
 
 
+# Words of a title that do not tell one song from another.
+_TITLE_NOISE = {
+  "elmo", "elmos", "lied", "lieder", "song", "chanson", "ist", "ein", "eine", "einen", "hat", "den", "der",
+  "die", "das", "dem", "sein", "seine", "auf", "zum", "zur", "sind", "dich", "und", "mit", "von", "singt",
+  "singen", "the", "a", "an", "of", "and", "le", "la", "les", "un", "une", "de", "du", "et",
+}
+# "das Lied nochmal", "dasselbe nochmal": the song that was just sung.
+_SAME_AGAIN = {
+  "de": r"\b(das ?selbe|das gleiche|dieses lied|das lied)\b[^.!?]*\b(noch ?mal|noch einmal|wieder)\b"
+  r"|\b(noch ?mal|noch einmal|wieder)\b[^.!?]*\b(das ?selbe|das gleiche|dieses lied|das lied)\b",
+  "fr": r"\b(la même|cette chanson)\b|\bencore la\b",
+  "en": r"\b(the same|that song|this song)\b[^.!?]*\b(again|once more)\b|\b(again|once more)\b[^.!?]*\b(the same|that song)\b",
+}
+
+
+def _words(text: str) -> list[str]:
+  return re.findall(r"[a-zà-ÿ0-9]+", (text or "").lower())
+
+
 @dataclass(frozen=True)
 class Song:
   id: str
@@ -98,6 +120,8 @@ class Song:
   seconds: float
   mouth: tuple[tuple[int, int], ...] = ()
   bpm: float = 104.0
+  tune: str = ""
+  keywords: tuple[str, ...] = ()  # what a child may call it: "kekse", "stern", ...
 
 
 def load_songs(directory: Path, language: str) -> list[Song]:
@@ -121,6 +145,8 @@ def load_songs(directory: Path, language: str) -> list[Song]:
         float(entry.get("seconds") or 0),
         mouth,
         float(entry.get("bpm") or 104.0),
+        str(entry.get("tune") or ""),
+        tuple(str(k).lower() for k in entry.get("keywords") or []),
       )
     )
   return songs
@@ -175,6 +201,7 @@ class SongLibrary:
     self._rng = rng or random.Random()
     self._songs = load_songs(self._dir, self.language)
     self._heard = HeardList(self._dir / f"read_{self._child}.json", what=f"Songs for {self._child}")
+    self._last: Song | None = None
     if self._songs:
       logger.info("Songs: %d in %s for %s", len(self._songs), self.language, self._child)
 
@@ -194,6 +221,9 @@ class SongLibrary:
       return False
     if re.search(sing, text) or (re.search(song, text) and re.search(request, text)):
       return True
+    # "Das Kekslied!", "Ich will das Lied mit dem Stern": a song called by its name.
+    if re.search(_SONG_WORD.get(lang, _SONG_WORD["en"]), text) and self.find(text) is not None:
+      return True
     if after_song:
       return bool(re.search(_MORE[lang], text))
     previous = previous_reply.lower()
@@ -207,6 +237,47 @@ class SongLibrary:
   def next_song(self) -> Song | None:
     chosen = self._heard.choose([s.id for s in self._songs], self._rng)
     return next((s for s in self._songs if s.id == chosen), None)
+
+  def find(self, user_text: str) -> Song | None:
+    """The song the child names ("das Lied mit den Keksen", "Kleiner Stern"), if one stands out.
+
+    Title words and keywords count double, the tune's name single; compounds
+    such as "Kekslied" count too. None when nothing matches or two songs tie.
+    """
+    text = " ".join(_words(user_text))
+    if not text:
+      return None
+
+    def has(word: str) -> bool:
+      # the word itself, with a plural ending, or as "<word>lied"
+      return bool(re.search(rf"\b{re.escape(word)}(e|n|s|en)?(lied\w*|song)?\b", text))
+
+    scores = []
+    for song in self._songs:
+      named = {w for w in _words(song.title) if w not in _TITLE_NOISE and len(w) > 2}
+      named |= {k for k in song.keywords if " " not in k}
+      phrases = [k for k in song.keywords if " " in k]
+      tune = {w for w in _words(song.tune) if w not in _TITLE_NOISE and len(w) > 3} - named
+      score = 2 * sum(has(w) for w in named) + 3 * sum(k in text for k in phrases) + sum(has(w) for w in tune)
+      scores.append((score, song))
+    scores.sort(key=lambda item: -item[0])
+    if not scores or scores[0][0] < 2:
+      return None
+    if len(scores) > 1 and scores[1][0] == scores[0][0]:
+      return None
+    return scores[0][1]
+
+  def pick(self, user_text: str) -> Song | None:
+    """The song to sing for this request: the one asked for, else one not heard yet."""
+    lang = self.language if self.language in _SAME_AGAIN else "en"
+    if self._last is not None and re.search(_SAME_AGAIN[lang], (user_text or "").lower()):
+      logger.info("Songs: the same again — %s", self._last.title)
+      return self._last
+    named = self.find(user_text)
+    if named is not None:
+      logger.info("Songs: asked for %s (%s)", named.title, named.id)
+    self._last = named or self.next_song()
+    return self._last
 
   def mark_sung(self, song: Song) -> None:
     self._heard.add(song.id, [s.id for s in self._songs])

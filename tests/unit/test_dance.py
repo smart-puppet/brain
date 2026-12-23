@@ -275,3 +275,44 @@ def test_when_the_reply_says_elmo_dances_he_does(tmp_path: Path) -> None:
   assert not orch._dancer.active
   assert wheels.offset_ms() == 0
   assert (tmp_path / "songs" / "read_mia.json").is_file()
+
+
+def test_elmo_dances_to_every_song_he_sings(tmp_path: Path) -> None:
+  orch, wheels = _dance_orch(tmp_path)
+  spoken: list[str] = []
+  dancing_at: dict[str, bool] = {}
+
+  def _submit(phrase: str) -> None:
+    spoken.append(phrase)
+    orch._on_tts_phrase_begin(phrase)
+    if phrase.startswith(CLIP_MARK):
+      time.sleep(0.3)
+    dancing_at[phrase] = orch._dancer is not None and orch._dancer.active
+    orch._on_tts_phrase_end(phrase)
+
+  orch._tts_pipeline.submit = _submit  # type: ignore[method-assign]
+  orch.conversation.draft_user = "Sing mir ein Lied!"  # a song, not a dance, was asked for
+  orch._start_generation()
+  _wait_for_generation(orch)
+  assert "Elmo singt dir ein Lied." in spoken  # announced as a song
+  assert dancing_at[CLIP_MARK + "s01"] is True
+  assert not orch._dancer.active
+  assert wheels.offset_ms() == 0
+
+
+def test_no_dancing_to_a_song_while_following_or_when_switched_off(tmp_path: Path) -> None:
+  orch, wheels = _dance_orch(tmp_path)
+  song = orch._songs.next_song()
+
+  class _Following:
+    mode = "follow"
+    allow_motion = True
+
+  orch._play = _Following()  # type: ignore[assignment]
+  assert orch._dances_to(song) is False
+  orch._play = None
+  assert orch._dances_to(song) is True
+  orch._dance_with_songs = False
+  assert orch._dances_to(song) is False
+  orch._dance_turn = True  # asked to dance: still dances
+  assert orch._dances_to(song) is True
