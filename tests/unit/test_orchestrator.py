@@ -1835,3 +1835,34 @@ def test_no_correction_when_nobody_is_in_view_after_the_turn() -> None:
   orch._face_glimpse_thread.join(timeout=2.0)
 
   assert drive.turns == [(60.0, "doa")]
+
+
+def _listening_orch_with_start_event() -> tuple[Orchestrator, FakeStt]:
+  cfg = _base_cfg()
+  cfg["vad"] = {"enabled": True, "gate_stt": True}
+  stt = FakeStt()
+  orch = _with_fake_playback(
+    Orchestrator(cfg, stt=stt, llm=FakeLlm(), tts=FakeTts(), vad=_ResumeVad())
+  )
+  orch._set_state(PipelineState.LISTENING)
+  return orch, stt
+
+
+def test_speech_start_right_after_a_barge_in_keeps_the_interrupting_words() -> None:
+  orch, stt = _listening_orch_with_start_event()
+  orch._barge_in_audio_kept_at = time.monotonic()  # the barge-in audio was just handed to STT
+  resets = stt.reset_calls
+
+  orch._handle_audio_chunk(np.full(320, 0.05, dtype=np.float32), 16000)
+
+  assert stt.reset_calls == resets  # "Elmo, was ist dein ..." is still in the STT buffer
+  assert orch._barge_in_audio_kept_at == 0.0
+
+
+def test_ordinary_speech_start_begins_a_clean_utterance() -> None:
+  orch, stt = _listening_orch_with_start_event()
+  resets = stt.reset_calls
+
+  orch._handle_audio_chunk(np.full(320, 0.05, dtype=np.float32), 16000)
+
+  assert stt.reset_calls == resets + 1

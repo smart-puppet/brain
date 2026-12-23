@@ -345,6 +345,8 @@ def apply_language_profile(config: dict[str, Any]) -> dict[str, Any]:
     config["llm"]["memory_enabled"] = bool(profile["memory_enabled"])
   if "memory_namespace" in profile:
     config["llm"]["memory_namespace"] = str(profile["memory_namespace"])
+  if "child_age" in profile:
+    config.setdefault("stories", {})["age"] = int(profile["child_age"])
 
   config["language"]["active"] = active
   return config

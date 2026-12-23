@@ -32,6 +32,7 @@ from puppet.orchestrator.face import doa_estimate, person_bearing_deg, plan_face
 from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
 from puppet.orchestrator.turns import looks_incomplete
+from puppet.stories import create_story_library
 from puppet.llm.perf import format_llama_perf, format_llama_perf_cli
 from puppet.orchestrator.latency import TurnLatencyTracker, format_turn_latency_line
 from puppet.orchestrator.trace import PipelineTracer
@@ -50,6 +51,9 @@ from puppet.tts.alignments import (
 from puppet.hardware.mouth import MouthController, create_mouth
 
 logger = logging.getLogger(__name__)
+
+# Speech must pause this long before a barge-in attempt is abandoned.
+_BARGE_IN_GAP_S = 0.25
 
 
 class Orchestrator:
@@ -194,6 +198,12 @@ class Orchestrator:
     self._yield_to_continuing_speech_enabled = bool(
       puppet_cfg.get("yield_to_continuing_speech", False)
     )
+    self._stories = create_story_library(config)
+    self._story_being_told = None
+    self._last_reply_was_story = False
+    self._story_barge_in_hold_s = (
+      int((config.get("stories") or {}).get("barge_in_hold_ms", 1000)) / 1000.0
+    )
     self._continuation_yields = 0
     self._continuation_max_wait_s = int(puppet_cfg.get("continuation_max_wait_ms", 6000)) / 1000.0
     self._stt_language = str((config.get("stt", {}) or {}).get("language", "de"))
@@ -253,7 +263,12 @@ class Orchestrator:
       self._respeaker_cfg.get("aec_barge_in_min_rms", 0.015)
     )
     self._aec_barge_in_since = 0.0
-    barge_roll_ms = max(pre_roll_ms, int(self._aec_barge_in_hold_s * 1000) + 200)
+    self._aec_barge_in_last_speech = 0.0
+    self._barge_in_audio_kept_at = 0.0
+    barge_roll_ms = max(
+      pre_roll_ms,
+      int(max(self._aec_barge_in_hold_s, self._story_barge_in_hold_s) * 1000) + 400,
+    )
     self._barge_in_pre_roll = RingBuffer(self._stt_rate * barge_roll_ms // 1000)
     self._pause_tts_on_speech = bool(self._respeaker_cfg.get("pause_tts_on_speech", False))
     # Pause/probe barge-in is for bleed without hardware AEC. With trust_aec,
@@ -777,6 +792,7 @@ class Orchestrator:
       return
     logger.info("Barge-in — cancelling playback")
     self._reply_in_progress = False
+    self._story_interrupted()
     self._abort_playback()
     self._tts_pipeline.stop()
     self._worker.stop()
@@ -795,6 +811,9 @@ class Orchestrator:
       if keep_barge_in_audio and self._barge_in_pre_roll.filled > 0:
         barge_pcm = self._barge_in_pre_roll.read_latest(self._barge_in_pre_roll.filled)
         self._barge_in_pre_roll.clear()
+        # The detector reports a new start right after the cancel; that must not
+        # throw away the start of the sentence that interrupted.
+        self._barge_in_audio_kept_at = time.monotonic()
         segment = self._stt_feed(barge_pcm, self._stt_rate)
         if segment:
           self._on_transcript(segment)
@@ -844,10 +863,16 @@ class Orchestrator:
       self._resume_reply_after_noise_probe()
       return
     logger.info("User interruption confirmed — cancelling current generation")
-    prefix = self._current_reply_text.strip()
+    story = self._story_being_told
+    prefix = (
+      self._stories.summary(story)  # not the whole text: it would fill the LLM context
+      if story is not None and self._stories is not None
+      else self._current_reply_text.strip()
+    )
     if prefix:
       self.conversation.add_assistant(prefix)
     self._reply_in_progress = False
+    self._story_interrupted()
     self._worker.stop()
     self._tts_pipeline.stop()
     self._stop_tts_playback()
@@ -1012,20 +1037,31 @@ class Orchestrator:
       return False
 
     speaking = self._user_speaking_now() and self._last_mic_rms >= self._aec_barge_in_min_rms
+    now = time.monotonic()
     if not speaking:
+      # The gaps between syllables do not end the interruption.
       if self._aec_barge_in_since > 0:
-        self._aec_barge_in_since = 0.0
-        self._barge_in_pre_roll.clear()
+        if now - self._aec_barge_in_last_speech <= _BARGE_IN_GAP_S:
+          self._barge_in_pre_roll.write(mic)
+        else:
+          self._aec_barge_in_since = 0.0
+          self._barge_in_pre_roll.clear()
       return False
 
     self._barge_in_pre_roll.write(mic)
-    now = time.monotonic()
+    self._aec_barge_in_last_speech = now
     if self._aec_barge_in_since <= 0:
       self._aec_barge_in_since = now
       if self._aec_barge_in_hold_s > 0:
         return False
     held_s = now - self._aec_barge_in_since
-    if held_s < self._aec_barge_in_hold_s:
+    # A story is not stopped by a giggle or a short comment.
+    hold_s = (
+      max(self._aec_barge_in_hold_s, self._story_barge_in_hold_s)
+      if self._story_being_told is not None
+      else self._aec_barge_in_hold_s
+    )
+    if held_s < hold_s:
       return False
 
     logger.info(
@@ -1162,8 +1198,11 @@ class Orchestrator:
               continue
             self._clear_fresh_speech_gate()
           now = time.monotonic()
+          interrupting = now - self._barge_in_audio_kept_at < 1.0
+          self._barge_in_audio_kept_at = 0.0
           continuing_turn = (
-            self._stt_tail_until > 0
+            interrupting
+            or self._stt_tail_until > 0
             or (
               bool(self.conversation.draft_user.strip())
               and self._last_stt_at > 0
@@ -1530,12 +1569,45 @@ class Orchestrator:
       self._defer_vision_tts = True
       logger.info("See-question with no fresh CameraJSON — capture before reply")
 
+    self._story_being_told = None
+    if self._stories is not None and self._stories.wants_story(
+      prompt,
+      previous_reply=self._last_assistant_text(),
+      after_story=self._last_reply_was_story,
+    ):
+      self._story_being_told = self._stories.next_story()
+    story = self._story_being_told
+    self._last_reply_was_story = story is not None
+    if story is not None:
+      logger.info("Story for %r: %s (%s)", prompt, story.title, story.id)
     epoch = self._worker.start(
       self.conversation,
       on_token=self._on_llm_token,
       on_done=self._on_generation_done,
+      scripted=self._stories.spoken(story) if story is not None else None,
     )
     self.bus.emit("generation_started", draft=self.conversation.draft_user, epoch=epoch)
+
+  def _last_assistant_text(self) -> str:
+    for message in reversed(self.conversation.messages):
+      if message.role == "assistant":
+        return message.content
+    return ""
+
+  def _story_interrupted(self) -> None:
+    """A story cut short counts as told once the child has heard most of it."""
+    story, self._story_being_told = self._story_being_told, None
+    if story is None or self._stories is None:
+      return
+    heard = len(self._spoken_reply_corpus) / max(1, len(self._stories.spoken(story)))
+    if heard >= 0.5:
+      self._stories.mark_read(story)
+    logger.info(
+      "Story %s interrupted after %.0f%% — %s",
+      story.id,
+      100 * min(heard, 1.0),
+      "counted as told" if heard >= 0.5 else "it may come up again",
+    )
 
   def _body_status_line(self) -> str:
     # Idle "standing still" is English Gemma copies as the whole reply. Only inject
@@ -2035,6 +2107,19 @@ class Orchestrator:
     self._latency.mark_turn_end()
     self._log_turn_summary()
     self._resume_stt_after_llm()
+
+    story = self._story_being_told
+    if story is not None and self._stories is not None:
+      # Told to the end: it will not come up again. The history keeps a short
+      # note instead of the full text so the LLM can talk about it afterwards.
+      self._story_being_told = None
+      self._stories.mark_read(story)
+      self._finish_spoken_turn(
+        self._stories.summary(story),
+        user_text=self.conversation.commit_draft(),
+        tag=" (story)",
+      )
+      return
 
     from puppet.play.actions import parse_robot_actions
 

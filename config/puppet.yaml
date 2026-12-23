@@ -54,3 +54,13 @@ puppet:
     servo_move_ms: 50
     fallback_flip_ms: 200
     debug: false
+
+# Stories read aloud when the child asks for one (instead of an improvised one).
+# Files: <dir>/stories.<de|fr|en>.txt, see src/puppet/stories.py. Which stories a
+# child gets depends on `child_age` in the language profile; what each child has
+# already heard is kept in <dir>/read_<memory_namespace>.json.
+stories:
+  enabled: true
+  dir: brain/stories
+  barge_in_hold_ms: 1000   # speech must last this long to interrupt a story
+

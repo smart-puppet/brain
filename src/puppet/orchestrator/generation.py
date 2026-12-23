@@ -10,6 +10,7 @@ from typing import Callable
 from puppet.core.types import Conversation
 from puppet.llm.base import LlmBackend
 from puppet.orchestrator.tts_pipeline import PhrasePlayback
+from puppet.stories import split_sentences
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class GenerationWorker:
     self._first_phrase_max_wait_s = max(0, first_phrase_max_wait_ms) / 1000.0
     self._phrase_playback = phrase_playback
     self._phrase_filter = phrase_filter
+    self._scripted: str | None = None
     self._phrase_clean = phrase_clean
     self._defer_tts = defer_tts
     self._lock = threading.Lock()
@@ -75,12 +77,15 @@ class GenerationWorker:
     *,
     on_token: Callable[[str], None] | None = None,
     on_done: Callable[[str, int], None] | None = None,
+    scripted: str | None = None,
   ) -> int:
+    """Generate and speak a reply. ``scripted`` text is spoken as is, without the LLM."""
     with self._lock:
       self.stop()
       self._epoch += 1
       epoch = self._epoch
       self.suppressed_phrases = 0
+      self._scripted = scripted
       self._cancel.clear()
       self._thread = threading.Thread(
         target=self._run,
@@ -107,7 +112,13 @@ class GenerationWorker:
     epoch: int,
   ) -> None:
     try:
-      for token in self._llm.stream_reply(conversation):
+      scripted = self._scripted
+      tokens = (
+        (sentence + " " for sentence in split_sentences(scripted))
+        if scripted is not None
+        else self._llm.stream_reply(conversation)
+      )
+      for token in tokens:
         if self._cancel.is_set() or epoch != self._epoch:
           break
         token_queue.put(token)
@@ -123,7 +134,12 @@ class GenerationWorker:
       return
     if self._defer_tts is not None and self._defer_tts():
       return
-    if self._phrase_filter is not None and not self._phrase_filter(text):
+    # The filter guards against what an LLM may blurt out; a script is trusted.
+    if (
+      self._scripted is None
+      and self._phrase_filter is not None
+      and not self._phrase_filter(text)
+    ):
       self.suppressed_phrases += 1
       logger.info("Suppressed TTS phrase (vision dump): %r", text[:80])
       return
@@ -176,6 +192,13 @@ class GenerationWorker:
         full_reply.append(token)
         if on_token:
           on_token(token)
+        if self._scripted is not None:
+          # A script arrives as whole sentences: the voice reads each in one
+          # breath instead of clause by clause (latency does not matter here).
+          self._submit_phrase(token_buffer)
+          token_buffer = ""
+          first_phrase = False
+          continue
         ready = (
           self._first_phrase_ready(token_buffer, first_token_at=first_token_at)
           if first_phrase
