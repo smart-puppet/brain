@@ -39,8 +39,8 @@ def test_other_languages_pass_through() -> None:
 
 
 def test_respell_replaces_whole_words_only() -> None:
-  pronounce = {"Mia": "Mija", "Zoé": "Zoe"}
-  assert respell("Hallo Mia! Mia, komm. Zoé auch.", pronounce) == "Hallo Mija! Mija, komm. Zoe auch."
+  pronounce = {"Mia": "Mija", "Chloé": "Chloe"}
+  assert respell("Hallo Mia! Mia, komm. Chloé auch.", pronounce) == "Hallo Mija! Mija, komm. Chloe auch."
   assert respell("Miau, sagt die Katze.", pronounce) == "Miau, sagt die Katze."
   assert respell("Hallo mia!", pronounce) == "Hallo Mija!"
   assert respell("Hallo Mia!", None) == "Hallo Mia!"
