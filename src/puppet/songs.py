@@ -3,7 +3,7 @@
 A language's songs are listed in ``<dir>/songs.<lang>.json``::
 
     {"songs": [{"id": "s01", "title": "...", "file": "s01.wav", "seconds": 24.7,
-                "mouth": [[350, 890], ...]}]}
+                "bpm": 100, "mouth": [[350, 890], ...]}]}
 
 ``mouth`` holds the times (ms) the jaw is open, one entry per sung syllable.
 The recordings are made offline (elmo-audio/sing); the voice model cannot sing
@@ -94,6 +94,7 @@ class Song:
   file: Path
   seconds: float
   mouth: tuple[tuple[int, int], ...] = ()
+  bpm: float = 104.0
 
 
 def load_songs(directory: Path, language: str) -> list[Song]:
@@ -110,7 +111,14 @@ def load_songs(directory: Path, language: str) -> list[Song]:
       continue
     mouth = tuple((int(a), int(b)) for a, b in entry.get("mouth") or [] if b > a)
     songs.append(
-      Song(str(entry["id"]), str(entry.get("title") or entry["id"]), path, float(entry.get("seconds") or 0), mouth)
+      Song(
+        str(entry["id"]),
+        str(entry.get("title") or entry["id"]),
+        path,
+        float(entry.get("seconds") or 0),
+        mouth,
+        float(entry.get("bpm") or 104.0),
+      )
     )
   return songs
 
@@ -198,11 +206,11 @@ class SongLibrary:
   def mark_sung(self, song: Song) -> None:
     self._heard.add(song.id, [s.id for s in self._songs])
 
-  def phrases(self, song: Song) -> list[str]:
+  def phrases(self, song: Song, *, intro: str | None = None, outro: str | None = None) -> list[str]:
     """What the puppet does: announce the song, sing it, ask how it was."""
     lang = self.language if self.language in _INTRO else "en"
-    intro = _INTRO[lang].format(title=song.title.rstrip(".!?"))
-    return [*split_sentences(intro), CLIP_MARK + song.id, _OUTRO[lang]]
+    intro = intro or _INTRO[lang].format(title=song.title.rstrip(".!?"))
+    return [*split_sentences(intro), CLIP_MARK + song.id, *split_sentences(outro or _OUTRO[lang])]
 
   def summary(self, song: Song) -> str:
     """What goes into the conversation history."""

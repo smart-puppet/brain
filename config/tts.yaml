@@ -17,3 +17,10 @@ tts:
   # without it. Never applied before the first audio of a reply.
   sentence_pause_ms: 250
   clause_pause_ms: 110
+  # Exclamations that open a reply ("Ooh,", "Juhu!", "Oh,", "Haha!") are played
+  # from recordings in <dir>/<lang>/ instead of synthesised: the voice cannot
+  # say them. Off for a language without recordings.
+  exclamations:
+    enabled: true
+    dir: models/tts/clips
+

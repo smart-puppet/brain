@@ -29,3 +29,5 @@ class TtsChunk:
   word_cues: list[WordCue] | None = None
   # Part of one unbroken recording (a song): no pause or fade between chunks.
   continuous: bool = False
+  # What follows this chunk: "sentence" (full pause) or "clause" (short pause).
+  end: str = "sentence"

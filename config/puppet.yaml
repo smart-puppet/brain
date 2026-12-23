@@ -73,3 +73,17 @@ songs:
   dir: brain/songs
   barge_in: false          # a child singing along does not stop the song
 
+# Dancing ("Tanz, Elmo!", or the Dance button on the HMI): the puppet sings a
+# song and the chassis wiggles left and right on the beat. It turns on the spot
+# and ends facing where it started; it never rolls forward or back. Needs
+# play.allow_motion. Without songs for the language it dances a few seconds.
+dance:
+  enabled: true
+  turn_speed: 120          # same as the turn toward the speaker (about 16 ms per degree)
+  swing_ms: 220            # half a sway; a full left-right swing is twice this
+  shimmy_ms: 110
+  spin: false              # a full turn now and then: winds up a charging cable
+  spin_ms: 5800
+  start_delay_ms: 400      # the sound leaves the speaker this long after it is queued
+  seconds_without_song: 8
+

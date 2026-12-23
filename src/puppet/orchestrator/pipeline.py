@@ -37,8 +37,10 @@ from puppet.orchestrator.face import (
 from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
 from puppet.orchestrator.turns import looks_incomplete
-from puppet.songs import create_song_library
+from puppet.play.dance import button_request, create_dancer, dance_lines, wants_dance
+from puppet.songs import CLIP_MARK, create_song_library
 from puppet.stories import create_story_library
+from puppet.tts.exclamations import create_exclamations
 from puppet.llm.perf import format_llama_perf, format_llama_perf_cli
 from puppet.orchestrator.latency import TurnLatencyTracker, format_turn_latency_line
 from puppet.orchestrator.trace import PipelineTracer
@@ -208,9 +210,16 @@ class Orchestrator:
     self._story_being_told = None
     self._last_reply_was_story = False
     self._songs = create_song_library(config)
+    self._exclamations = create_exclamations(config, self.tts.sample_rate())
     self._song_being_sung = None
     self._last_reply_was_song = False
     self._song_barge_in = bool((config.get("songs") or {}).get("barge_in", False))
+    self._dancer = None  # built once the drive exists, see _dance_ready
+    self._dance_turn = False
+    self._last_reply_was_dance = False
+    dance_cfg = config.get("dance") or {}
+    self._dance_start_delay_s = int(dance_cfg.get("start_delay_ms", 400)) / 1000.0
+    self._dance_seconds_without_song = float(dance_cfg.get("seconds_without_song", 8))
     self._story_barge_in_hold_s = (
       int((config.get("stories") or {}).get("barge_in_hold_ms", 1000)) / 1000.0
     )
@@ -567,7 +576,7 @@ class Orchestrator:
       play_chunk=self._play_tts_chunk,
       on_phrase_begin=self._on_tts_phrase_begin,
       on_phrase_end=self._on_tts_phrase_end,
-      clip_source=self._song_clip,
+      clip_source=self._recorded_audio,
     )
     self._vision_lang = language_locale(
       str((config.get("language") or {}).get("active") or "en")
@@ -1596,6 +1605,10 @@ class Orchestrator:
       self._cancel_face_search("asked to stop")
       if self._drive is not None:
         self._drive.idle()
+    elif self._dancer is not None and self._dancer.active:
+      # Dancing without a song goes on after the spoken line: any word ends it.
+      logger.info("Dance stopped: the child is talking")
+      self._dancer.stop()
     else:
       self._maybe_face_speaker()
     self._prepare_llm_scene_cache()
@@ -1605,9 +1618,16 @@ class Orchestrator:
 
     self._story_being_told = None
     self._song_being_sung = None
+    self._dance_turn = False
     previous_reply = self._last_assistant_text()
     scripted: str | list[str] | None = None
-    if self._songs is not None and self._songs.wants_song(
+    language = str((self.config.get("stt") or {}).get("language", "de"))
+    if self._dance_ready() and wants_dance(
+      prompt, language, after_dance=self._last_reply_was_dance
+    ):
+      self._dance_turn = True
+      self._song_being_sung = self._songs.next_song() if self._songs is not None else None
+    elif self._songs is not None and self._songs.wants_song(
       prompt, previous_reply=previous_reply, after_song=self._last_reply_was_song
     ):
       self._song_being_sung = self._songs.next_song()
@@ -1616,9 +1636,23 @@ class Orchestrator:
     ):
       self._story_being_told = self._stories.next_story()
     song, story = self._song_being_sung, self._story_being_told
-    self._last_reply_was_song = song is not None
+    self._last_reply_was_dance = self._dance_turn
+    self._last_reply_was_song = song is not None and not self._dance_turn
     self._last_reply_was_story = story is not None
-    if song is not None:
+    if self._dance_turn:
+      intro, outro = dance_lines(language, song.title if song is not None else None)
+      logger.info("Dance for %r%s", prompt, f" to {song.title} ({song.id})" if song else "")
+      if self._play is not None and self._play.mode != "idle":
+        self._play.set_mode("idle", announce=False)
+      self._cancel_face_search("dancing")
+      if song is not None:
+        scripted = self._songs.phrases(song, intro=intro, outro=outro)  # dancing starts with the song
+      else:
+        scripted = intro
+        self._dancer.start(
+          bpm=110, duration_s=self._dance_seconds_without_song, delay_s=self._dance_start_delay_s
+        )
+    elif song is not None:
       logger.info("Song for %r: %s (%s)", prompt, song.title, song.id)
       scripted = self._songs.phrases(song)
     elif story is not None:
@@ -1632,11 +1666,39 @@ class Orchestrator:
     )
     self.bus.emit("generation_started", draft=self.conversation.draft_user, epoch=epoch)
 
+  def _dance_ready(self) -> bool:
+    """True when the puppet may dance (drive connected, motion allowed, dance enabled)."""
+    if self._dancer is None and self._drive is not None:
+      self._dancer = create_dancer(self.config, self._drive)
+    return self._dancer is not None
+
+  def _dance_from_button(self) -> None:
+    """The HMI's Dance button: as if the child had asked."""
+    if not self._dance_ready():
+      logger.info("Dance button ignored: dancing is off (no drive, or motion not allowed)")
+      return
+    with self._state_lock:
+      idle = self.state == PipelineState.LISTENING and not self._reply_in_progress
+    if not idle or self._user_speaking_now():
+      logger.info("Dance button ignored: Elmo is busy")
+      return
+    language = str((self.config.get("stt") or {}).get("language", "de"))
+    self.conversation.draft_user = button_request(language)
+    self._await_fresh_speech = False
+    self._start_generation()
+
   def _song_clip(self, phrase: str):
     """Audio of a "♪<id>" phrase (a song recording), or None for text the voice speaks."""
     if self._songs is None:
       return None
     return self._songs.clip(phrase, self.tts.sample_rate())
+
+  def _recorded_audio(self, phrase: str):
+    """Recordings that replace synthesis: a song, or the exclamation that opens a phrase."""
+    clip = self._song_clip(phrase)
+    if clip is None and self._exclamations is not None:
+      clip = self._exclamations.chunks(phrase, self.tts.synthesize_stream)
+    return clip
 
   def _last_assistant_text(self) -> str:
     for message in reversed(self.conversation.messages):
@@ -1646,6 +1708,8 @@ class Orchestrator:
 
   def _story_interrupted(self) -> None:
     """A story cut short counts as told once the child has heard most of it."""
+    if self._dancer is not None and self._dancer.active and self._song_being_sung is not None:
+      self._dancer.stop()
     if self._song_being_sung is not None:
       logger.info("Song %s interrupted — it may come up again", self._song_being_sung.id)
       self._song_being_sung = None
@@ -1744,6 +1808,14 @@ class Orchestrator:
 
   def _announce_play_event(self, reason: str) -> None:
     """Speak a canned line for play start/stop/found (Piper; no LLM)."""
+    if reason == "dance":
+      self._dance_from_button()
+      return
+    if reason == "stop_dance":
+      if self._dancer is not None and self._dancer.active:
+        logger.info("Dance stopped from the HMI")
+        self._dancer.stop()
+      return
     if reason not in ("found", "giveup", "seek", "nofollow"):
       return
     from puppet.play.phrases import play_phrase
@@ -2433,6 +2505,9 @@ class Orchestrator:
       return
     self._recent_tts_phrases.append(text)
     self._spoken_reply_corpus = f"{self._spoken_reply_corpus} {text}".strip()
+    song = self._song_being_sung
+    if self._dance_turn and song is not None and text.startswith(CLIP_MARK) and self._dancer is not None:
+      self._dancer.start(bpm=song.bpm, duration_s=song.seconds, delay_s=self._dance_start_delay_s)
     self._open_playback()
     self._warmup_playback()
     self._latency.mark_tts_phrase(text)
@@ -2572,11 +2647,13 @@ class Orchestrator:
     self._mouth.pump_timeline(self._playback)
     self._mouth_reply_samples += int(samples.size)
     # Piper yields one chunk per sentence, so another chunk of this phrase follows a full stop.
-    self._tts_prev_end = "sentence"
+    self._tts_prev_end = chunk.end
     self._tts_prev_trailing_ms = edge_silence_ms(chunk.samples, self.tts.sample_rate())[1]
     self._tts_prev_chunk_done_at = time.monotonic()
 
   def _on_tts_phrase_end(self, _phrase: str) -> None:
+    if _phrase.startswith(CLIP_MARK) and self._dancer is not None and self._dancer.active:
+      self._dancer.stop(recentre=True)  # the song is over: face the child again
     self._tts_prev_end = "clause" if _phrase.rstrip().endswith((",", ";", ":")) else "sentence"
     self._mouth.on_phrase_end()
     if self._playback is not None:

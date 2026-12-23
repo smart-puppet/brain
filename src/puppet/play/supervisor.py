@@ -238,6 +238,15 @@ class PlaySupervisor:
         self.apply_speeds(payload)
         return
       mode = str(payload.get("mode") or payload.get("cmd") or "").lower()
+      if mode == "dance":
+        # The voice pipeline sings and dances; hand it over from the play thread.
+        self.set_mode("idle", announce=False)
+        with self._lock:
+          self._pending_announce = "dance"
+        return
+      if mode in ("stop", "idle"):
+        with self._lock:
+          self._pending_announce = "stop_dance"
       if mode in ("stop", "idle", "follow", "seek", "back", "forward"):
         if mode == "back":
           self.backup_once()

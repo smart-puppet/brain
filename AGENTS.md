@@ -56,6 +56,12 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   (loudness, jaw movements, writes `brain/songs/`), then copy `brain/songs/` to
   the robot. `check_pitch.py` compares a render with its score.
 - Both live under `brain/`, which is not in git.
+- Recorded exclamations ("Ooh,", "Juhu!", "Haha!", "Oh ja!"): `models/tts/clips/de/`
+  (`clips.json` + wavs, not in git), used by `src/puppet/tts/exclamations.py`.
+  Made on the PC with `elmo-audio/clips/make_interjections.py` (voice clone,
+  several takes, checked automatically) and `package.py` (picks takes, loudness).
+- Dancing (`src/puppet/play/dance.py`) plays one of the songs; the beat comes
+  from `bpm` in `songs.de.json`.
 
 ## Things that bite
 

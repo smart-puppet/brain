@@ -102,7 +102,7 @@ See [movement.md](../../docs/movement.md) for the full follow / hide-and-seek de
 | `follow.unstick_after` | `2` | Reverse after this many blocked ticks; reverse immediately if left and right are also tight |
 | `follow.uturn_after` | `3` | Reverses without escaping a corner → U-turn toward the freer side |
 
-Voice: Gemma tags (`<<follow>>`, `<<seek>>`, `<<stop>>`, `<<back>>`). MQTT: `robot/play/cmd` (`follow` / `seek` / `idle` / `back`). Eye sliders publish `robot/play/speeds` (live).
+Voice: Gemma tags (`<<follow>>`, `<<seek>>`, `<<stop>>`, `<<back>>`). MQTT: `robot/play/cmd` (`follow` / `seek` / `dance` / `idle` / `back`). `dance` (also "Tanz, Elmo!") sings a song while the chassis wiggles on the spot, see `dance:` in `puppet.yaml`. Eye sliders publish `robot/play/speeds` (live).
 
 ## Common tuning
 
