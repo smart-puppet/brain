@@ -159,6 +159,8 @@ class WhisperStt(SttBackend):
     self._gate_unsure_logprob = None if gate_unsure_logprob is None else float(gate_unsure_logprob)
     self._gate_unsure_max_active_prob = float(gate_unsure_max_active_prob)
     self.last_rejected_language: str | None = None
+    # Whisper's own transcript of the last utterance when the second model's was used.
+    self.last_alternative = ""
     self.last_avg_logprob: float | None = None
     self._second_opinion = second_opinion
     self._min_avg_logprob = None if min_avg_logprob is None else float(min_avg_logprob)
@@ -282,6 +284,7 @@ class WhisperStt(SttBackend):
     )
     self._dump(audio, raw_text, lang_probs)
     self.last_rejected_language = None
+    self.last_alternative = ""
     gate_thresholds = self._gate_thresholds(loud / 1000.0)
     if gate_thresholds is not None:
       foreign = foreign_language(
@@ -326,6 +329,8 @@ class WhisperStt(SttBackend):
           other,
         )
         return None
+      if other != text:
+        self.last_alternative = text  # what Whisper heard, should the other model be the one that is wrong
       return TranscriptSegment(text=other, is_final=True, end_of_utterance=True)
     if self._unsure_and_not_active_language(lang_probs):
       self.last_rejected_language = "other"

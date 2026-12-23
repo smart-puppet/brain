@@ -260,6 +260,7 @@ def test_second_opinion_replaces_unsure_whisper_transcript(monkeypatch, tmp_path
   seg = stt.finalize()
   assert seg is not None and seg.text == "Wie alt bist du?"
   assert second.calls == 1
+  assert stt.last_alternative == "Wir sind hier!"  # Whisper's version stays available
 
 
 def test_second_opinion_is_not_asked_when_whisper_is_confident(monkeypatch, tmp_path: Path) -> None:

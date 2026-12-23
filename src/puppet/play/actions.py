@@ -52,11 +52,15 @@ _STANDING_STILL_SENTENCE_RE = re.compile(
 
 # Gemma often EOS after the canned motion sentence and never writes the tag.
 # Honor that spoken line from the prompt — not the child's words.
+# Also the LLM's own variations ("Okay, Elmo fährt ein Stück mehr rückwärts"):
+# a puppet that says it rolls back and stays put looks broken.
 _SPOKEN_FORWARD_RE = re.compile(
-  r"(?iu)j['’]avance un peu|roll forward a little|fahre ein stück vor"
+  r"(?iu)j['’]avance|elmo avance|(roll|move|go|come)s? (\w+ ){0,3}(forward|closer)"
+  r"|(f[aä]hr|roll|komm|geh)(e|t|st)? (\w+ ){0,4}(vor|vorw(ä|ae)rts|nach vorne?|n(ä|ae)her)\b"
 )
 _SPOKEN_BACK_RE = re.compile(
-  r"(?iu)je recule un peu|roll backward a little|fahre ein stück rückwärts"
+  r"(?iu)je recule|elmo recule|(roll|move|go)s? (\w+ ){0,3}(back|backwards?)\b"
+  r"|(f[aä]hr|roll|geh)(e|t|st)? (\w+ ){0,4}(r(ü|ue)ckw(ä|ae)rts|zur(ü|ue)ck|nach hinten)\b"
 )
 _SPOKEN_SEEK_RE = re.compile(
   r"(?iu)jouer\s+[àa]\s+cache[\s-]*cache|je te cherche|"

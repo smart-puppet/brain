@@ -179,3 +179,51 @@ def test_with_motion_off_or_already_following_the_llm_answers() -> None:
   orch, llm, _spoken = _orch(play)
   _say(orch, "Komm her!")
   assert llm.asked == 1
+
+
+def test_a_bit_more_repeats_the_last_roll() -> None:
+  play = _Play()
+  orch, llm, _spoken = _orch(play)
+  _say(orch, "Kannst du ein bisschen zurückgehen?")
+  orch._set_state(PipelineState.LISTENING)
+  _say(orch, "Ein bisschen mehr.")  # said on the robot; it answered and stayed put
+  assert play.calls == ["back", "back"]
+  assert llm.asked == 0
+  # Without a roll just before, "mehr" is ordinary talk.
+  play = _Play()
+  orch, llm, _spoken = _orch(play)
+  _say(orch, "Ein bisschen mehr.")
+  assert play.calls == [] and llm.asked == 1
+
+
+def test_replies_that_say_the_puppet_rolls_are_acted_on() -> None:
+  from puppet.play.actions import parse_robot_actions
+
+  for reply, action in (
+    ("Okay, ich fahre ein Stück mehr rückwärts.", "back"),  # the LLM on the robot, no tag
+    ("Okay, Elmo fährt ein Stück rückwärts.", "back"),
+    ("Okay, ich fahre ein Stueck zurueck.", "back"),
+    ("Okay, ich fahre ein Stück vor.", "forward"),
+    ("Elmo kommt ein bisschen näher.", "forward"),
+    ("D'accord, je recule un peu.", "back"),
+    ("Okay, I will roll forward a little.", "forward"),
+  ):
+    assert parse_robot_actions(reply)[1] == [action], reply
+  for reply in ("Elmo mag Rot.", "Das Auto fährt schnell.", "Elmo geht es gut."):
+    assert parse_robot_actions(reply)[1] == [], reply
+
+
+def test_request_only_the_first_recogniser_heard_still_moves_the_robot() -> None:
+  # Robot, 23 Dec: Whisper "Gernst du ein bisschen zurückgehen?", the second
+  # model "Kannst du ambitionieren?" was taken, Elmo chatted and stayed put.
+  play = _Play()
+  orch, llm, _spoken = _orch(play)
+  orch.stt.last_alternative = "Gernst du ein bisschen zurückgehen?"  # type: ignore[attr-defined]
+  _say(orch, "Kannst du ambitionieren?")
+  assert play.calls == ["back"]
+  assert llm.asked == 0
+  # No alternative: ordinary talk.
+  orch.stt.last_alternative = ""  # type: ignore[attr-defined]
+  orch._set_state(PipelineState.LISTENING)
+  _say(orch, "Kannst du ambitionieren?")
+  assert play.calls == ["back"] and llm.asked == 1

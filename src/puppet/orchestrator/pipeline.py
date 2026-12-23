@@ -44,7 +44,7 @@ from puppet.play.dance import (
   says_it_dances,
   wants_dance,
 )
-from puppet.play.intents import blocked_line, motion_intent, seek_start_line
+from puppet.play.intents import blocked_line, motion_intent, seek_start_line, wants_more
 from puppet.play.phrases import play_phrase
 from puppet.songs import CLIP_MARK, create_song_library
 from puppet.stories import create_story_library, split_sentences
@@ -229,6 +229,8 @@ class Orchestrator:
     self._dance_start_delay_s = int(dance_cfg.get("start_delay_ms", 400)) / 1000.0
     self._dance_seconds_without_song = float(dance_cfg.get("seconds_without_song", 8))
     self._dance_with_songs = bool(dance_cfg.get("with_songs", True))
+    self._last_roll_intent: str | None = None
+    self._last_roll_at = 0.0
     self._story_barge_in_hold_s = (
       int((config.get("stories") or {}).get("barge_in_hold_ms", 1000)) / 1000.0
     )
@@ -1641,8 +1643,24 @@ class Orchestrator:
     intent = None
     if self._play is not None and self._play.allow_motion:
       intent = motion_intent(prompt, language)
+      if intent is None:
+        # Two recognisers disagreed and the second was taken: if only the first
+        # one heard a request to move, it was a request to move.
+        heard_also = str(getattr(self.stt, "last_alternative", "") or "")
+        intent = motion_intent(heard_also, language) if heard_also else None
+        if intent is not None:
+          logger.info("Motion request heard by the first recogniser: %r", heard_also)
       if intent in ("follow", "seek") and self._play.mode == intent:
         intent = None  # already doing it: let the puppet just answer
+      if (
+        intent is None
+        and self._last_roll_intent is not None
+        and time.monotonic() - self._last_roll_at < 30.0
+        and wants_more(prompt, language)
+      ):
+        intent = self._last_roll_intent  # "ein bisschen mehr" after a roll
+    if intent in ("forward", "back"):
+      self._last_roll_intent, self._last_roll_at = intent, time.monotonic()
     if intent is not None:
       # A clear request to move is acted on directly: the LLM tags it too rarely.
       logger.info("Motion request %r: %s", prompt, intent)

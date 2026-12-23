@@ -105,6 +105,20 @@ def motion_intent(user_text: str, language: str) -> str | None:
   return None
 
 
+# After a roll: "ein bisschen mehr", "noch ein Stück", "weiter" mean the same again.
+_MORE = {
+  "de": r"\b(mehr|weiter|noch ?mal|noch (ein|einen) ?(stück|bisschen|bissel|wenig|schritt|mal)|noch weiter)\b",
+  "fr": r"\b(encore|plus|un peu plus)\b",
+  "en": r"\b(more|further|again|a bit more|keep going)\b",
+}
+
+
+def wants_more(user_text: str, language: str) -> bool:
+  """True for a short "a bit more" (only meaningful right after a forward or backward roll)."""
+  text = (user_text or "").lower()
+  return 0 < len(text.split()) <= 5 and bool(re.search(_MORE[_lang(language)], text))
+
+
 def seek_start_line(language: str) -> str:
   return _SEEK_START[_lang(language)]
 
