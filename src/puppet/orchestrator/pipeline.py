@@ -37,7 +37,13 @@ from puppet.orchestrator.face import (
 from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
 from puppet.orchestrator.turns import looks_incomplete
-from puppet.play.dance import button_request, create_dancer, dance_lines, wants_dance
+from puppet.play.dance import (
+  button_request,
+  create_dancer,
+  dance_lines,
+  says_it_dances,
+  wants_dance,
+)
 from puppet.play.intents import blocked_line, motion_intent, seek_start_line
 from puppet.play.phrases import play_phrase
 from puppet.songs import CLIP_MARK, create_song_library
@@ -1689,6 +1695,40 @@ class Orchestrator:
       self._dancer = create_dancer(self.config, self._drive)
     return self._dancer is not None
 
+  def _dance_because_it_said_so(self, spoken: str) -> None:
+    """The LLM answered "Elmo tanzt mit dir!": dance, or the puppet is fibbing.
+
+    The song is queued behind the reply that is being spoken; dancing starts
+    and stops with it like in a requested dance.
+    """
+    language = str((self.config.get("stt") or {}).get("language", "de"))
+    if self._dance_turn or not self._dance_ready() or not says_it_dances(spoken, language):
+      return
+    if self._play is not None and self._play.mode != "idle":
+      return  # following or seeking: the wheels are busy
+    song = self._songs.next_song() if self._songs is not None else None
+    logger.info("Dance: the reply says so%s", f" — {song.title} ({song.id})" if song else "")
+    self._cancel_face_search("dancing")
+    self._last_reply_was_dance = True
+    if song is None:
+      self._dancer.start(
+        bpm=110, duration_s=self._dance_seconds_without_song, delay_s=self._dance_start_delay_s
+      )
+      return
+    self._dance_turn = True
+    self._song_being_sung = song
+    try:
+      self._tts_pipeline.submit(CLIP_MARK + song.id)
+      self._tts_pipeline.wait_done()
+    finally:
+      interrupted = self._song_being_sung is None
+      self._song_being_sung = None
+      self._dance_turn = False
+      if self._dancer is not None and self._dancer.active:
+        self._dancer.stop(recentre=True)
+    if not interrupted:
+      self._songs.mark_sung(song)
+
   def _dance_from_button(self) -> None:
     """The HMI's Dance button: as if the child had asked."""
     if not self._dance_ready():
@@ -2364,6 +2404,7 @@ class Orchestrator:
     from puppet.play.actions import parse_robot_actions
 
     spoken, actions = parse_robot_actions(reply or "")
+    self._dance_because_it_said_so(spoken)
     if getattr(self, "_bridge_phrase_spoken", False) and not self._vision_fresh_this_turn:
       spoken = " ".join(self._recent_tts_phrases).strip() or spoken
     if actions:

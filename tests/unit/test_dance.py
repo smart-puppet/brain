@@ -9,7 +9,15 @@ import pytest
 
 from puppet.core.types import PipelineState
 from puppet.orchestrator.pipeline import Orchestrator
-from puppet.play.dance import Dancer, button_request, create_dancer, dance_lines, dance_moves, wants_dance
+from puppet.play.dance import (
+  Dancer,
+  button_request,
+  create_dancer,
+  dance_lines,
+  dance_moves,
+  says_it_dances,
+  wants_dance,
+)
 from puppet.songs import CLIP_MARK
 from test_orchestrator import FakeLlm, FakeStt, PassthroughVad, _base_cfg, _wait_for_generation, _with_fake_playback
 from test_songs import _ClipTts, _write_songs
@@ -43,6 +51,9 @@ class _Wheels:
     ("Elmo, tanz!", "de"), ("Tanz mal!", "de"), ("Kannst du tanzen?", "de"), ("Tanz mit mir!", "de"),
     ("Ich will tanzen.", "de"), ("Lass uns tanzen!", "de"), ("Dance, Elmo!", "en"), ("Can you dance?", "en"),
     ("Danse !", "fr"), ("Tu peux danser ?", "fr"),
+    # said to the robot on 23 Dec, as the recogniser wrote them; nothing happened
+    ("Ich möchte das getanzt!", "de"), ("Ja, ich tanze mit dir! Ich tanze auch mit dir!", "de"),
+    ("Komm, wir tanzen!", "de"),
   ],
 )
 def test_asking_for_a_dance(text: str, lang: str) -> None:
@@ -212,3 +223,52 @@ def test_hmi_button_starts_a_dance_and_cancel_stops_it(tmp_path: Path) -> None:
   orch._dancer.start(bpm=600, duration_s=30.0)
   orch._announce_play_event("stop_dance")
   assert not orch._dancer.active
+
+
+def test_reply_that_claims_to_dance() -> None:
+  # The LLM's answers on the robot while it stood still.
+  for reply in (
+    "Juhu! Elmo tanzt mit dir. Wir können ganz schön hüpfen und singen!",
+    "Ooh, Mia! Das ist ein toller Tanz. Elmo tanzt mit dir ganz lieb.",
+    "Oh, Mia! Elmo kennt Danzel nicht. Er mag aber gerne tanzen mit dir.",
+  ):
+    assert says_it_dances(reply, "de"), reply
+  for reply in (
+    "Elmo kann leider nicht tanzen.",
+    "Gestern hat Elmo getanzt.",
+    "Der Bär im Buch ist lustig.",
+    "Elmo mag Rot.",
+  ):
+    assert not says_it_dances(reply, "de"), reply
+
+
+class _DancingLlm(FakeLlm):
+  def stream_reply(self, conversation):
+    yield "Juhu! Elmo tanzt mit dir."
+
+
+def test_when_the_reply_says_elmo_dances_he_does(tmp_path: Path) -> None:
+  orch, wheels = _dance_orch(tmp_path)
+  orch.llm = _DancingLlm()
+  orch._worker._llm = orch.llm
+  spoken: list[str] = []
+  dancing_at: dict[str, bool] = {}
+
+  def _submit(phrase: str) -> None:
+    spoken.append(phrase)
+    orch._on_tts_phrase_begin(phrase)
+    if phrase.startswith(CLIP_MARK):
+      time.sleep(0.3)
+    dancing_at[phrase] = orch._dancer is not None and orch._dancer.active
+    orch._on_tts_phrase_end(phrase)
+
+  orch._tts_pipeline.submit = _submit  # type: ignore[method-assign]
+  orch._tts_pipeline.wait_done = lambda timeout=None: None  # type: ignore[method-assign]
+  orch.conversation.draft_user = "Kennst du Danzel?"  # the recogniser's "Kannst du tanzen?"
+  orch._start_generation()
+  _wait_for_generation(orch)
+  assert spoken[-1] == CLIP_MARK + "s01"
+  assert dancing_at[CLIP_MARK + "s01"] is True
+  assert not orch._dancer.active
+  assert wheels.offset_ms() == 0
+  assert (tmp_path / "songs" / "read_mia.json").is_file()

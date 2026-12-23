@@ -23,7 +23,10 @@ _LEFT, _RIGHT = "turn_left", "turn_right"
 # (asks to dance right away, dance word, request word, talking about dancing, refusal)
 _REQUEST = {
   "de": (
-    r"^\W*(?:elmo\W+)?(?:tanz|tanze)\b(?!\w)|\btanz (?:mal|mit|für|doch|bitte)\b",
+    r"^\W*(?:elmo\W+)?(?:tanz|tanze)\b(?!\w)|\btanz (?:mal|mit|für|doch|bitte)\b"
+    # "Ich tanze mit dir!", and what the recogniser makes of "ich möchte, dass du
+    # tanzt": "Ich möchte das getanzt!"
+    r"|\btanz\w* (?:\w+ )?mit (?:mir|dir|uns)\b|\b(?:möchte|will|wünsche)\b.*\b(?:tanz\w*|getanzt)\b",
     r"\btanz(?:en|st|t)?\b",
     r"\b(kannst|willst|möchtest|magst|will|möchte|bitte|lass|los|komm|mit mir|für mich|elmo|du|wir)\b",
     r"\b(habe?|hat|hatte|haben|war|waren|gestern|getanzt|kindergarten|ballett|schule)\b",
@@ -74,11 +77,35 @@ def wants_dance(user_text: str, language: str, *, after_dance: bool = False) -> 
   text = (user_text or "").lower()
   if not text.strip() or len(text.split()) > 12:
     return False  # a request is short; a long sentence is talk the robot overhears
-  if re.search(refusal, text) or re.search(comment, text):
+  if re.search(refusal, text):
     return False
-  if re.search(now, text) or (re.search(word, text) and re.search(request, text)):
+  if re.search(now, text):
+    return True
+  if re.search(comment, text):
+    return False
+  if re.search(word, text) and re.search(request, text):
     return True
   return after_dance and bool(re.search(_AGAIN[lang], text))
+
+
+# The puppet itself says it is dancing ("Elmo tanzt mit dir"): then it must.
+_SAYS_IT_DANCES = {
+  "de": r"\b(elmo|ich|wir|er)\b[^.!?]{0,40}\btanz(t|e|en)\b|\btanzen wir\b|\blass uns tanzen\b",
+  "fr": r"\b(elmo|je|on|nous|il)\b[^.!?]{0,40}\bdans(e|er|ons)\b",
+  "en": r"\b(elmo|i|we|he)\b[^.!?]{0,40}\bdanc(e|es|ing)\b|\blet's dance\b",
+}
+_NOT_DANCING = {
+  "de": r"\b(nicht|kein\w*|nie|später|leider)\b[^.!?]{0,25}\btanz|\btanz\w*[^.!?]{0,25}\b(nicht|später)\b|\bgetanzt\b",
+  "fr": r"\b(ne|pas|jamais|plus tard)\b[^.!?]{0,25}\bdans|\bdansé\b",
+  "en": r"\b(not|can't|cannot|never|later)\b[^.!?]{0,25}\bdanc|\bdanced\b",
+}
+
+
+def says_it_dances(reply: str, language: str) -> bool:
+  """True when the puppet's own reply claims it is dancing or about to."""
+  lang = _lang(language)
+  text = (reply or "").lower()
+  return bool(re.search(_SAYS_IT_DANCES[lang], text)) and not re.search(_NOT_DANCING[lang], text)
 
 
 def dance_lines(language: str, song_title: str | None) -> tuple[str, str]:
