@@ -91,6 +91,7 @@ def test_seek_backs_out_of_a_corner() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     seek_map=True,
     seek_giveup_ticks=40,
     seek_giveup_s=0,
@@ -138,6 +139,7 @@ def test_seek_faces_mapped_frontier_after_scan() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     seek_map=True,
     turn_ms_per_deg=10,
     follow_spin_deg=90,
@@ -164,6 +166,7 @@ def test_seek_stops_shallow_when_view_stays_open() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     seek_map=True,
     turn_ms_per_deg=10,
     seek_scan_deg=90,
@@ -198,6 +201,7 @@ def test_seek_uses_body_clearance_before_furniture() -> None:
   }
   mem = PlayMemory(search_phase="roll", had_scan=True, wander_i=2)
   cfg = PlayConfig(
+    seek_strategy="wander",
     seek_map=True,
     seek_clearance_m=1.15,
     robot_radius_m=0.35,

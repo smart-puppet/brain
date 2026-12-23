@@ -63,6 +63,17 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
 - Dancing (`src/puppet/play/dance.py`) plays one of the songs; the beat comes
   from `bpm` in `songs.de.json`.
 
+## Follow, hide and seek, dancing, moving on request
+
+- What the child may ask for with the wheels is read from the child's words in
+  `src/puppet/play/intents.py` (follow, hide and seek, forward, back) and
+  `src/puppet/play/dance.py`; the LLM's `<<follow>>` tags still work but it
+  emits them too rarely to rely on.
+- `tests/sim/play_sim.py` runs follow and hide and seek in simulated rooms:
+  `PYTHONPATH=src python tests/sim/play_sim.py --runs 200 --show 2`. Change the
+  policy (`src/puppet/play/policy.py`, `stations.py`) against it, then try on
+  the robot; it is a model, not the living room.
+
 ## Things that bite
 
 - Never change files under the robot's `.venv` or `build/` while the brain runs

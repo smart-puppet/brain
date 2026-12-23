@@ -435,6 +435,7 @@ def test_seek_station_look_then_faces_and_rolls() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     turn_ms_per_deg=10,
     seek_scan_deg=90,
     seek_face_deg=90,
@@ -461,6 +462,7 @@ def test_seek_keeps_rolling_after_first_look() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     turn_ms_per_deg=10,
     seek_scan_deg=90,
     seek_face_deg=0,
@@ -487,6 +489,7 @@ def test_seek_plants_look_after_shallow_opening() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     turn_ms_per_deg=10,
     seek_scan_deg=90,
     seek_face_deg=0,
@@ -507,6 +510,7 @@ def test_seek_plants_look_after_shallow_opening() -> None:
 
 def test_seek_lost_person_uses_follow_look_then_resumes() -> None:
   cfg = PlayConfig(
+    seek_strategy="wander",
     found_m=1.5,
     follow_stop_m=1.5,
     turn_ms_per_deg=10,
@@ -561,6 +565,7 @@ def test_seek_dead_end_reverses_and_uturns() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     turn_ms_per_deg=10,
     seek_scan_deg=90,
     seek_face_deg=0,
@@ -612,6 +617,7 @@ def test_seek_turns_instead_of_rolling_into_furniture() -> None:
   }
   mem = PlayMemory()
   cfg = PlayConfig(
+    seek_strategy="wander",
     turn_ms_per_deg=10,
     seek_scan_deg=90,
     seek_face_deg=90,
@@ -680,6 +686,9 @@ def test_follow_start_spins_then_nofollow() -> None:
     follow_spin_deg=90,
     search_turn_dur_ms=300,
   )
+  # The child usually stands in front when the game starts: two frames for the
+  # detector before the robot turns away to look around.
+  assert [plan_follow(scene, mem, cfg).reason for _ in range(2)] == ["lost", "lost"]
   first = plan_follow(scene, mem, cfg)
   assert first.cmd == "turn_left"
   assert first.reason == "scan"
@@ -954,24 +963,33 @@ def test_follow_searches_once_the_close_person_has_really_gone() -> None:
   cfg = PlayConfig(follow_stop_m=1.5, close_lost_ticks_max=2)
   mem = PlayMemory()
   plan_follow(_person(0.92, 0.6), mem, cfg)
-  # Nothing near any more: they walked off to the right.
+  # Nothing near any more. The robot had just turned toward them, so they were
+  # about in the middle: two frames for the detector, then search on their side.
   gone = {"closest_m": 2.4, "sectors": {"left": 2.4, "center": 2.4, "right": 2.4}, "objects": []}
+  assert [plan_follow(gone, mem, cfg).reason for _ in range(2)] == ["lost", "lost"]
   nudge = plan_follow(gone, mem, cfg)
   assert (nudge.cmd, nudge.reason) == ("turn_right", "recover")
-  # Still something close, but the wait is over after two frames.
+  # Still something close where they were (the robot had turned to them): stay put.
   mem2 = PlayMemory()
   plan_follow(_person(0.92, 0.6), mem2, cfg)
   near = {"closest_m": 0.7, "sectors": {"left": 0.9, "center": 0.7, "right": 0.9}, "objects": []}
   reasons = [plan_follow(near, mem2, cfg).reason for _ in range(3)]
+  assert reasons == ["close", "close", "close"]
+  # Seen at the very edge with no position to go by, and then gone: search that side.
+  mem3 = PlayMemory()
+  edge = _person(0.92, 0.6)
+  del edge["objects"][0]["cx"]
+  plan_follow(edge, mem3, cfg)
+  reasons = [plan_follow(near, mem3, cfg).reason for _ in range(3)]
   assert reasons == ["close", "close", "recover"]
 
 
 def test_look_around_steps_cover_a_camera_view_once_the_turn_rate_is_known() -> None:
   empty = {"closest_m": 2.5, "sectors": {"left": 2.5, "center": 2.5, "right": 2.5}, "objects": []}
   # Uncalibrated (8 ms per degree): the configured pulse.
-  assert plan_follow(empty, PlayMemory(), PlayConfig(search_turn_dur_ms=420)).dur_ms == 420
+  assert plan_follow(empty, PlayMemory(), PlayConfig(search_turn_dur_ms=420, lost_ticks_max=0)).dur_ms == 420
   # Measured 20 ms per degree: 40 degrees per step, and a full turn takes 7.2 s of turning.
-  cfg = PlayConfig(search_turn_dur_ms=420, turn_ms_per_deg=20)
+  cfg = PlayConfig(search_turn_dur_ms=420, turn_ms_per_deg=20, lost_ticks_max=0)
   mem = PlayMemory()
   steps = []
   while True:
@@ -1017,3 +1035,94 @@ def test_supervisor_ignores_turns_it_cannot_measure() -> None:
   sup._pending_turn = (100, 10.0)
   sup._calibrate_turn(Pose2D(x=0.0, y=0.0, yaw_deg=20.0, live=True, samples=50))  # too short
   assert sup.cfg.turn_ms_per_deg == 8
+
+
+def test_person_at_the_frame_edge_who_vanishes_is_searched_on_that_side_at_once() -> None:
+  cfg = PlayConfig(lost_ticks_max=2)
+  mem = PlayMemory()
+  far_right = {
+    "closest_m": 2.5,
+    "sectors": {"left": 2.5, "center": 2.5, "right": 2.5},
+    "objects": [{"label": "person", "dist_m": 2.5, "bearing": "right"}],  # no cx: "right" is all we know
+  }
+  empty = {"closest_m": 2.5, "sectors": {"left": 2.5, "center": 2.5, "right": 2.5}, "objects": []}
+  plan_follow(far_right, mem, cfg)
+  nudge = plan_follow(empty, mem, cfg)
+  assert (nudge.cmd, nudge.reason) == ("turn_right", "recover")
+
+
+def test_person_lost_in_the_middle_of_the_picture_is_chased_then_looked_for() -> None:
+  # Real log and simulation: one missed detection used to start a half turn away
+  # from a child who was straight ahead.
+  cfg = PlayConfig(lost_ticks_max=2, follow_chase_m=2.0, forward_m_per_s=0.3, forward_dur_ms=500)
+  mem = PlayMemory()
+  ahead = {
+    "closest_m": 2.8,
+    "sectors": {"left": 3.0, "center": 2.8, "right": 3.0},
+    "objects": [{"label": "person", "dist_m": 2.8, "bearing": "center", "cx": 0.05}],
+  }
+  empty = {"closest_m": 3.0, "sectors": {"left": 3.0, "center": 3.0, "right": 3.0}, "objects": []}
+  assert plan_follow(ahead, mem, cfg).reason == "approach"
+  reasons = [plan_follow(empty, mem, cfg).reason for _ in range(4)]
+  assert reasons == ["lost", "lost", "chase", "chase"]
+  # Seen again: back to following.
+  assert plan_follow(ahead, mem, cfg).reason == "approach"
+  # Something in the way: no blind rolling, look around instead.
+  mem2 = PlayMemory()
+  plan_follow(ahead, mem2, cfg)
+  wall = {"closest_m": 0.5, "sectors": {"left": 0.6, "center": 0.5, "right": 0.6}, "objects": []}
+  reasons = [plan_follow(wall, mem2, cfg).reason for _ in range(3)]
+  assert reasons == ["lost", "lost", "scan"]
+
+
+def test_furniture_between_robot_and_person_does_not_make_it_wiggle_for_ever() -> None:
+  # Simulation: something 0.75 m away at the edge of the picture, the person
+  # straight ahead. The robot turned away, turned back, turned away... for minutes.
+  cfg = PlayConfig(follow_avoid_max=3)
+  mem = PlayMemory()
+  centred = {
+    "closest_m": 0.75,
+    "sectors": {"left": 1.7, "center": 1.8, "right": 0.76},
+    "objects": [{"label": "person", "dist_m": 2.6, "bearing": "center", "cx": 0.0}],
+  }
+  after_avoid = {
+    "closest_m": 1.1,
+    "sectors": {"left": 1.3, "center": 2.1, "right": 1.7},
+    "objects": [{"label": "person", "dist_m": 2.6, "bearing": "right", "cx": 0.45}],
+  }
+  reasons = []
+  for _ in range(6):
+    reasons.append(plan_follow(centred, mem, cfg).reason)
+    if reasons[-1] == "blocked":
+      break
+    reasons.append(plan_follow(after_avoid, mem, cfg).reason)
+  assert reasons == ["avoid", "turn_to_person"] * 3 + ["blocked"]
+  # In hide and seek, a person in plain sight who cannot be reached is found.
+  mem = PlayMemory()
+  found = None
+  for _ in range(8):
+    found = plan_seek(centred, mem, cfg)
+    if found.reason == "found":
+      break
+    plan_seek(after_avoid, mem, cfg)
+  assert found is not None and found.reason == "found"
+
+
+def test_approach_that_gets_no_nearer_stops_pushing() -> None:
+  cfg = PlayConfig()
+  mem = PlayMemory()
+  ahead = {
+    "closest_m": 1.85,
+    "sectors": {"left": 2.0, "center": 1.86, "right": 2.7},
+    "objects": [{"label": "person", "dist_m": 2.4, "bearing": "center", "cx": 0.0}],
+  }
+  reasons = [plan_follow(ahead, mem, cfg).reason for _ in range(6)]
+  assert reasons == ["approach"] * 4 + ["blocked", "approach"]  # then it tries again
+  # Getting nearer: keep going.
+  mem = PlayMemory()
+  reasons = []
+  for dist in (3.4, 3.2, 3.0, 2.8, 2.6, 2.4, 2.2):
+    scene = {**ahead, "closest_m": dist, "objects": [{"label": "person", "dist_m": dist, "bearing": "center", "cx": 0.0}]}
+    scene["sectors"] = {"left": dist, "center": dist, "right": dist}
+    reasons.append(plan_follow(scene, mem, cfg).reason)
+  assert set(reasons) == {"approach"}

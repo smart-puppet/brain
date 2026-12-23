@@ -190,6 +190,30 @@ class PlaySupervisor:
       )
     )
 
+  def path_ahead_clear(self, *, min_m: float = 0.45, timeout_s: float = 2.5) -> bool:
+    """False when the camera sees something right in front of the robot.
+
+    Without a picture the answer is True: the forward nudge is short, and a
+    camera that is down must not make the robot refuse to move.
+    """
+    result = self._scene.request_capture(timeout_s=timeout_s)
+    if not result.get("ok"):
+      logger.info("Play forward: no picture (%s) — not checking the path", result.get("error"))
+      return True
+    sectors = result.get("sectors") if isinstance(result.get("sectors"), dict) else {}
+    ranges = []
+    for value in (result.get("closest_m"), sectors.get("center")):
+      try:
+        value = float(value)
+      except (TypeError, ValueError):
+        continue
+      if value == value and value > 0:
+        ranges.append(value)
+    if ranges and min(ranges) < min_m:
+      logger.info("Play forward refused: something %.2f m ahead", min(ranges))
+      return False
+    return True
+
   def forward_once(self) -> None:
     """Stop follow/seek, then one timed forward nudge."""
     self.set_mode("idle", announce=False)

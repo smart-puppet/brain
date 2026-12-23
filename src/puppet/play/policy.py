@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from puppet.play.explore import OccupancyMap
+from puppet.play.stations import StationMemory, plan_station_search
 
 
 @dataclass
@@ -44,6 +45,24 @@ class PlayConfig:
   # A person standing right at the robot fills the frame and the detector drops
   # them now and then: wait this many frames before searching for them.
   close_lost_ticks_max: int = 4
+  # A person last seen further out than this (0 centre, 1 frame edge) walked out
+  # of the picture; nearer the centre, a missing box is the detector flickering
+  # or the person stepping behind something.
+  follow_exit_cx: float = 0.55
+  # Lost in the middle of the picture: roll up to this far toward where they
+  # were before looking around (they went round a corner or behind furniture).
+  follow_chase_m: float = 2.0
+  # Something stands between the robot and the person: after this many turns
+  # away that did not open a path, stay put facing them instead of turning
+  # away and back for ever.
+  follow_avoid_max: int = 3
+  # Hide-and-seek search. "stations": full look round, roll to the widest
+  # opening, look again (see stations.py). "wander": the earlier reactive search.
+  seek_strategy: str = "stations"
+  seek_stop_m: float = 0.9          # stop rolling when the range ahead falls below this
+  seek_side_m: float = 0.5          # never roll with anything nearer than this in view
+  seek_forward_max_ms: int = 1100
+  seek_look_round_deg: int = 400    # a full look, with margin for an imprecise turn rate
   found_m: float = 2.0
   seek_giveup_ticks: int = 240
   seek_giveup_s: float = 180.0
@@ -93,12 +112,20 @@ class PlayMemory:
   last_person_side: str = ""
   last_person_m: Optional[float] = None
   close_lost_ticks: int = 0
+  # Where in the frame the person should be now (-1 left edge .. +1 right edge).
+  last_person_cx: Optional[float] = None
+  chase_left_m: float = 0.0
+  avoid_ticks: int = 0
+  approach_from_m: Optional[float] = None  # person distance before the last approach roll
+  approach_stalls: int = 0
   search_phase: str = ""
   spun_ms: int = 0
   last_roll_dir: str = ""
   face_target_ms: int = 0
   had_scan: bool = False
   chasing: bool = False
+  stations: Any = field(default=None, repr=False)
+  odo_yaw: Optional[float] = None
   explore: Any = field(default=None, repr=False)
   rng: Any = field(default=None, repr=False, compare=False)
 
@@ -289,6 +316,15 @@ def _floor_pct(scene: dict[str, Any]) -> Optional[float]:
   return None
 
 
+def _left_the_frame(mem: PlayMemory, cfg: PlayConfig) -> bool:
+  """True when the person was last seen near a frame edge, so they walked out sideways."""
+  if mem.last_person_side not in ("left", "right"):
+    return False
+  if mem.last_person_cx is None:
+    return True  # no position, only "left"/"right": trust it
+  return abs(mem.last_person_cx) >= cfg.follow_exit_cx
+
+
 def plan_follow(
   scene: dict[str, Any],
   mem: PlayMemory,
@@ -316,10 +352,13 @@ def plan_follow(
         return DriveNudge("idle", reason="close")
     # Close legs often drop the box while the child is still in front.
     # If they walked off left/right, turn that way — do not stand still.
-    exited = mem.last_person_side in ("left", "right")
+    exited = _left_the_frame(mem, cfg)
     if (
       mem.had_person
       and not exited
+      and not mem.search_phase
+      and mem.last_person_m is not None
+      and mem.last_person_m <= cfg.follow_stop_m + 0.3
       and closest_m is not None
       and closest_m <= cfg.follow_stop_m
     ):
@@ -340,6 +379,9 @@ def plan_follow(
   mem.close_lost_ticks = 0
   person_m = _finite_m(person.get("dist_m"))
   mem.last_person_m = person_m
+  mem.chase_left_m = (
+    min(cfg.follow_chase_m, max(0.0, person_m - 0.5 * cfg.follow_stop_m)) if person_m is not None else 0.0
+  )
   raw_cx = person.get("cx")
   cx: Optional[float] = None
   if isinstance(raw_cx, (int, float)) and raw_cx == raw_cx:
@@ -358,7 +400,10 @@ def plan_follow(
     mem.last_person_side = bearing
   elif not mem.last_person_side:
     mem.last_person_side = "center"
+  mem.last_person_cx = cx
   _clear_stuck(mem)
+  if bearing != "center":
+    mem.approach_from_m = None
 
   # Close enough: stay put, but keep facing a person who is off to one side
   # (otherwise they slip out of the frame and the search starts turning).
@@ -371,6 +416,9 @@ def plan_follow(
       raw_ms = int(round(turn_deg * max(1, int(cfg.turn_ms_per_deg))))
       max_ms = max(int(cfg.turn_dur_ms), 360)
       dur_ms = max(int(cfg.follow_min_turn_ms), min(max_ms, raw_ms))
+      # After this turn the person should sit this much nearer the centre.
+      turned = dur_ms / max(1, int(cfg.turn_ms_per_deg)) / (cfg.camera_hfov_deg * 0.5)
+      mem.last_person_cx = (1 if cx > 0 else -1) * max(0.0, abs(cx) - turned)
     else:
       dur_ms = _dur(cfg, cfg.turn_dur_ms, mem)
     return DriveNudge(
@@ -391,7 +439,8 @@ def plan_follow(
     cfg=cfg,
     floor_ahead_pct=_floor_pct(scene),
   ):
-    if _both_sides_tight(sectors, cfg):
+    mem.avoid_ticks += 1
+    if _both_sides_tight(sectors, cfg) or mem.avoid_ticks > max(0, cfg.follow_avoid_max):
       return DriveNudge("idle", reason="blocked", person=person)
     avoid_dir = _freer_turn(sectors, mem)
     return DriveNudge(
@@ -402,6 +451,16 @@ def plan_follow(
       person=person,
     )
 
+  mem.avoid_ticks = 0
+  # Rolling toward them but not getting nearer: the wheels are held by something
+  # the camera does not see. Stop pushing; they are in plain sight anyway.
+  if mem.approach_from_m is not None and person_m is not None:
+    mem.approach_stalls = mem.approach_stalls + 1 if person_m > mem.approach_from_m - 0.03 else 0
+  if mem.approach_stalls >= 4:
+    mem.approach_stalls = 0
+    mem.approach_from_m = None
+    return DriveNudge("idle", reason="blocked", person=person)
+  mem.approach_from_m = person_m
   fwd_ms = _dur(cfg, cfg.forward_dur_ms, mem)
   if person_m is not None and person_m < cfg.follow_stop_m + 0.8:
     frac = max(0.35, min(1.0, (person_m - cfg.follow_stop_m) / 0.8))
@@ -466,12 +525,34 @@ def _plan_lost(
   Person walked off left/right: keep turning that way until they are back or
   180°, then the same full-turn look.
   """
-  del scene
-  exited = mem.last_person_side in ("left", "right")
-  if mem.had_person and not exited:
+  exited = _left_the_frame(mem, cfg)
+  voice_points_elsewhere = (
+    not mem.had_person
+    and use_doa
+    and heading_error_deg is not None
+    and abs(heading_error_deg) >= cfg.doa_deadband_deg
+  )
+  if not exited and not mem.search_phase and not voice_points_elsewhere:
+    # In the middle of the picture a moment ago (or the game has just begun and
+    # the child stands in front): first wait out a detector flicker, then roll
+    # toward where they were (round the corner they took).
     mem.lost_ticks += 1
     if mem.lost_ticks <= max(0, cfg.lost_ticks_max):
       return DriveNudge("idle", reason="lost")
+    if mem.had_person and mem.chase_left_m > 0.3:
+      sectors = scene.get("sectors") if isinstance(scene.get("sectors"), dict) else {}
+      if _blocked_ahead_of_person(
+        person_m=None,
+        closest_m=_finite_m(scene.get("closest_m")),
+        center_m=_finite_m(sectors.get("center")),
+        cfg=cfg,
+        floor_ahead_pct=_floor_pct(scene),
+      ):
+        mem.chase_left_m = 0.0
+      else:
+        dur = max(180, int(cfg.forward_dur_ms))
+        mem.chase_left_m -= max(0.15, float(cfg.forward_m_per_s)) * dur / 1000.0
+        return DriveNudge("forward", speed=cfg.forward_speed, dur_ms=dur, reason="chase")
   _begin_follow_search(mem, cfg, heading_error_deg=heading_error_deg, use_doa=use_doa)
   recover_ms = _spin_target_ms(cfg, cfg.follow_recover_deg)
   spin_ms = _spin_target_ms(cfg, cfg.follow_spin_deg)
@@ -767,8 +848,12 @@ def plan_seek(
   person = nearest_person(scene)
   if person is not None:
     mem.chasing = True
+    if mem.stations is not None:
+      # The chase moves the robot: if the person gets away, look round afresh.
+      mem.stations.restart_look()
     nudge = plan_follow(scene, mem, cfg, heading_error_deg=heading_error_deg)
-    if nudge.reason == "close":
+    # Close enough, or in plain sight with furniture in between: found.
+    if nudge.reason in ("close", "blocked"):
       mem.lost_ticks = 0
       mem.wander_i = 0
       mem.search_phase = ""
@@ -784,14 +869,38 @@ def plan_seek(
       _end_seek_chase(mem)
     else:
       return _commit_seek(mem, cfg, lost)
-  return _plan_seek_lost(scene, mem, cfg)
+  return _plan_seek_lost(scene, mem, cfg, odom_pose)
+
+
+def _plan_seek_stations(
+  scene: dict[str, Any], mem: PlayMemory, cfg: PlayConfig, odom_pose: Any = None
+) -> DriveNudge:
+  mem.lost_ticks += 1
+  if _seek_should_giveup(mem, cfg):
+    return DriveNudge("idle", reason="giveup")
+  if mem.stations is None:
+    mem.stations = StationMemory()
+  measured = None
+  if odom_pose is not None and getattr(odom_pose, "live", False):
+    yaw = float(odom_pose.yaw_deg)
+    if mem.odo_yaw is not None:
+      measured = (yaw - mem.odo_yaw + 180.0) % 360.0 - 180.0
+    mem.odo_yaw = yaw
+  else:
+    mem.odo_yaw = None
+  cmd, dur_ms, reason = plan_station_search(scene, mem.stations, cfg, measured_turn_deg=measured)
+  speed = cfg.forward_speed if cmd == "forward" else cfg.seek_turn_speed
+  return _commit_seek(mem, cfg, DriveNudge(cmd, speed=speed if cmd != "idle" else 0, dur_ms=dur_ms, reason=reason))
 
 
 def _plan_seek_lost(
   scene: dict[str, Any],
   mem: PlayMemory,
   cfg: PlayConfig,
+  odom_pose: Any = None,
 ) -> DriveNudge:
+  if cfg.seek_strategy == "stations":
+    return _plan_seek_stations(scene, mem, cfg, odom_pose)
   mem.lost_ticks += 1
   if _seek_should_giveup(mem, cfg):
     return DriveNudge("idle", reason="giveup")

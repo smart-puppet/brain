@@ -80,10 +80,27 @@ play:
     search_forward_ticks: 12  # unused while cruising; kept for config compatibility
     search_forward_dur_ms: 650   # short seek pulse — camera sees far, don't drive deep
     lost_ticks: 2             # YOLO flicker wait after a tracked person vanishes
-    turn_ms_per_deg: 8        # chassis calibration (same as DoA face-speaker)
+    # Time the chassis needs per degree of turn. 16 is what the turn toward the
+    # speaker uses (a 48 degree turn lands on the person); 8 made every "full
+    # look round" stop after less than half a circle. Refined from the gyro
+    # while following or seeking, when the MCU streams odometry.
+    turn_ms_per_deg: 16
+    search_turn_deg: 40       # one look-round step (the camera sees 62 degrees)
+    follow_chase_m: 2.0       # person lost straight ahead: roll this far toward where they were, then look round
     follow_spin_deg: 360      # look-around at follow start
     follow_recover_deg: 180   # turn toward the side the person left the frame
-    seek_scan_deg: 180        # first seek look (half turn, not a full spin)
+    # Hide and seek. "stations": look all the way round, roll to the widest
+    # opening, look again; never reverses; a person in plain sight who cannot be
+    # reached counts as found. "wander" is the earlier reactive search.
+    # In simulated rooms (tests/sim/play_sim.py, 200 games each, 200 s limit):
+    #   child standing in the open:   stations 100% found, wander 97%
+    #   child hidden behind furniture: stations 79% with the gyro, 56% without;
+    #                                  wander 52%
+    #   furniture touched per game:    stations 0.0, wander 2.9
+    seek_strategy: stations
+    seek_stop_m: 0.9          # stations: stop rolling when the range ahead falls below this
+    seek_side_m: 0.5          # stations: never roll with anything nearer than this in view
+    seek_scan_deg: 180        # wander only: first seek look (half turn, not a full spin)
     seek_look_deg: 100        # after a short roll, look toward the other side / opening
     seek_face_deg: 45         # face the next opening without over-turning
     seek_station_m: 1.2       # max cruise into an opening before planting a look

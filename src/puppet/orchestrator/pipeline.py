@@ -38,8 +38,10 @@ from puppet.orchestrator.generation import GenerationWorker
 from puppet.orchestrator.tts_pipeline import PhraseTtsPipeline
 from puppet.orchestrator.turns import looks_incomplete
 from puppet.play.dance import button_request, create_dancer, dance_lines, wants_dance
+from puppet.play.intents import blocked_line, motion_intent, seek_start_line
+from puppet.play.phrases import play_phrase
 from puppet.songs import CLIP_MARK, create_song_library
-from puppet.stories import create_story_library
+from puppet.stories import create_story_library, split_sentences
 from puppet.tts.exclamations import create_exclamations
 from puppet.llm.perf import format_llama_perf, format_llama_perf_cli
 from puppet.orchestrator.latency import TurnLatencyTracker, format_turn_latency_line
@@ -518,7 +520,12 @@ class Orchestrator:
             forward_m_per_s=float(follow.get("forward_m_per_s", 0.30)),
             map_res_m=float(follow.get("map_res_m", 0.1)),
             map_size_m=float(follow.get("map_size_m", 12.0)),
-            turn_ms_per_deg=int(follow.get("turn_ms_per_deg", 8)),
+            turn_ms_per_deg=int(follow.get("turn_ms_per_deg", 16)),
+            search_turn_deg=int(follow.get("search_turn_deg", 40)),
+            follow_chase_m=float(follow.get("follow_chase_m", 2.0)),
+            seek_strategy=str(follow.get("seek_strategy", "stations")),
+            seek_stop_m=float(follow.get("seek_stop_m", 0.9)),
+            seek_side_m=float(follow.get("seek_side_m", 0.5)),
             follow_spin_deg=int(follow.get("follow_spin_deg", 360)),
             follow_recover_deg=int(follow.get("follow_recover_deg", 180)),
             seek_scan_deg=int(follow.get("seek_scan_deg", 180)),
@@ -1622,7 +1629,17 @@ class Orchestrator:
     previous_reply = self._last_assistant_text()
     scripted: str | list[str] | None = None
     language = str((self.config.get("stt") or {}).get("language", "de"))
-    if self._dance_ready() and wants_dance(
+    intent = None
+    if self._play is not None and self._play.allow_motion:
+      intent = motion_intent(prompt, language)
+      if intent in ("follow", "seek") and self._play.mode == intent:
+        intent = None  # already doing it: let the puppet just answer
+    if intent is not None:
+      # A clear request to move is acted on directly: the LLM tags it too rarely.
+      logger.info("Motion request %r: %s", prompt, intent)
+      line = seek_start_line(language) if intent == "seek" else play_phrase(intent, language)
+      scripted = [*split_sentences(line), f"<<{intent}>>"]
+    elif self._dance_ready() and wants_dance(
       prompt, language, after_dance=self._last_reply_was_dance
     ):
       self._dance_turn = True
@@ -1922,8 +1939,11 @@ class Orchestrator:
     if self._play is not None:
       if direction == "backward":
         self._play.backup_once()
-      else:
+      elif self._play.path_ahead_clear():
         self._play.forward_once()
+      else:
+        language = str((self.config.get("stt") or {}).get("language", "de"))
+        self._tts_pipeline.submit(blocked_line(language))
       return
     if self._drive is None:
       logger.warning("LLM %s but no drive client", direction)
