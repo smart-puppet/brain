@@ -20,6 +20,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from puppet.forget import child_key
+
 logger = logging.getLogger(__name__)
 
 _HEADER = re.compile(r"^###\s*(?P<id>[\w-]+)\s*\|\s*(?P<age>\d+)\s*\|\s*(?P<title>.+?)\s*$")
@@ -141,7 +143,7 @@ class StoryLibrary:
   ) -> None:
     self._dir = Path(directory)
     self.language = language_code(language)
-    self._child = re.sub(r"[^\w-]+", "_", child.strip().lower()) or "child"
+    self._child = child_key(child)
     self._rng = rng or random.Random()
     path = self._dir / f"stories.{self.language}.txt"
     stories = parse_stories(path.read_text(encoding="utf-8")) if path.is_file() else []

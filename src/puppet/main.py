@@ -6,6 +6,7 @@ import signal
 import sys
 
 from puppet.core import load_config
+from puppet.forget import apply_pending_resets
 from puppet.hardware.mouth_debug import configure_mouth_logging
 from puppet.orchestrator import Orchestrator
 
@@ -88,6 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     "Language %s (restart brain to apply a change from Eye)",
     (config.get("language") or {}).get("active"),
   )
+  apply_pending_resets(config)  # "forget this child" from the Eye HMI, before memory loads
   global _restart_requested
   _restart_requested = False
   _install_shutdown_signals()
