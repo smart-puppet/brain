@@ -28,6 +28,11 @@ _PHRASES: dict[str, dict[str, str]] = {
     "fr": "Je ne vois personne a suivre.",
     "de": "Ich sehe niemanden, dem ich folgen kann.",
   },
+  "stuck": {
+    "en": "Oh no, Elmo is stuck! Can you help me?",
+    "fr": "Oh non, Elmo est coincé ! Tu peux m'aider ?",
+    "de": "Oh nein, Elmo steckt fest! Kannst du mir helfen?",
+  },
   "closer": {
     "en": "I'm coming closer!",
     "fr": "J'arrive, je me rapproche!",

@@ -454,6 +454,11 @@ class Orchestrator:
 
     self._play = None
     self._play_scene = None
+    self._join_enabled = False
+    self._join_cooldown_s = 20.0
+    self._join_sector_deg = 110.0
+    self._join_near_m = 1.6
+    self._join_last_at = 0.0
     play_cfg = config.get("play", {}) or {}
     if bool(play_cfg.get("enabled", False)):
       try:
@@ -497,12 +502,26 @@ class Orchestrator:
         self._play_scene = play_scene
         odom_cfg = play_cfg.get("odom", {}) or {}
         odom_tracker = OdomTracker(
-          meters_per_count=float(odom_cfg.get("meters_per_count", 0.00028)),
-          wheel_base_m=float(odom_cfg.get("wheel_base_m", 0.105)),
+          meters_per_count=float(odom_cfg.get("meters_per_count", 0.0000813)),
+          wheel_base_m=float(odom_cfg.get("wheel_base_m", 0.116)),
           gyro_deg_per_s_per_lsb=float(odom_cfg.get("gyro_deg_per_s_per_lsb", 0.035)),
           gyro_z_sign=float(odom_cfg.get("gyro_z_sign", 1.0)),
           gyro_deadband_lsb=int(odom_cfg.get("gyro_deadband_lsb", 8)),
+          forward_count_sign=float(odom_cfg.get("forward_count_sign", -1.0)),
         )
+        from dataclasses import fields as _dc_fields
+
+        from puppet.play.nav import NavConfig
+
+        nav_cfg_in = play_cfg.get("nav", {}) or {}
+        nav_known = {f.name for f in _dc_fields(NavConfig)}
+        nav_config = NavConfig(**{k: v for k, v in nav_cfg_in.items() if k in nav_known})
+        nav_config.meters_per_count = float(odom_cfg.get("meters_per_count", 0.0000813))
+        join_cfg = play_cfg.get("join", {}) or {}
+        self._join_enabled = bool(join_cfg.get("enabled", False))
+        self._join_cooldown_s = float(join_cfg.get("cooldown_s", 20.0))
+        self._join_sector_deg = float(join_cfg.get("sector_deg", 110.0))
+        self._join_near_m = float(join_cfg.get("near_m", 1.6))
         self._play = PlaySupervisor(
           scene=play_scene,
           drive=self._drive,
@@ -572,6 +591,11 @@ class Orchestrator:
           announce_fn=self._announce_play_event,
           settle_roll_ms=int(play_cfg.get("settle_roll_ms", 450)),
           settle_turn_ms=int(play_cfg.get("settle_turn_ms", 200)),
+          navigator=str(play_cfg.get("navigator", "smooth")),
+          nav_config=nav_config,
+          hold_fn=self._nav_hold,
+          stream_hz=float(play_cfg.get("stream_hz", 10.0)),
+          scene_latency_ms=int(play_cfg.get("scene_latency_ms", 120)),
         )
         self._play.start()
         logger.info(
@@ -704,6 +728,22 @@ class Orchestrator:
         or self.state != PipelineState.LISTENING
         or self._user_speaking_now()
       )
+
+  def _nav_hold(self) -> str:
+    """Why the smooth navigator should stand still right now, or "".
+
+    "listen": somebody is talking; with the motors off the microphone hears
+    them properly. "think": speech recognition and the LLM are running and
+    want the GPU, so the camera pipeline pauses too. While the puppet itself
+    speaks it keeps rolling.
+    """
+    if self._play_announce_active:
+      return "listen"
+    if self.state in (PipelineState.THINKING, PipelineState.INTERRUPT_CAPTURE):
+      return "think"
+    if self._user_speaking_now():
+      return "listen"
+    return ""
 
   def _reply_still_active(self) -> bool:
     with self._state_lock:
@@ -1610,12 +1650,12 @@ class Orchestrator:
 
     if (
       self._play is not None
-      and self._play.mode in ("follow", "seek")
+      and self._play.mode != "idle"
       and user_asked_to_stop(prompt)
     ):
       logger.info("Play → idle (user asked to stop)")
       self._play.set_mode("idle")
-    elif self._play is not None and self._play.mode in ("follow", "seek"):
+    elif self._play is not None and self._play.mode != "idle":
       # The play supervisor has the wheels (and uses the voice direction to
       # search); a second turn toward the speaker fights it.
       logger.debug("Face skip: %s mode is driving", self._play.mode)
@@ -1905,7 +1945,7 @@ class Orchestrator:
         logger.info("Dance stopped from the HMI")
         self._dancer.stop()
       return
-    if reason not in ("found", "giveup", "seek", "nofollow"):
+    if reason not in ("found", "giveup", "seek", "nofollow", "stuck"):
       return
     from puppet.play.phrases import play_phrase
 
@@ -2111,7 +2151,7 @@ class Orchestrator:
     ingest = self._face_scene
     if ingest is None or self._drive is None:
       return
-    if self._play is not None and self._play.mode in ("follow", "seek"):
+    if self._play is not None and self._play.mode != "idle":
       return  # scenes are streaming for the play mode; a second request would collide
     if self._face_search_running():
       return
@@ -2185,7 +2225,7 @@ class Orchestrator:
 
     def _stopped() -> bool:
       play = self._play
-      return cancel.is_set() or (play is not None and play.mode in ("follow", "seek"))
+      return cancel.is_set() or (play is not None and play.mode != "idle")
 
     def _search() -> None:
       heading = voice_deg  # commanded so far, relative to where the robot stood
@@ -2260,6 +2300,8 @@ class Orchestrator:
     )
     person_bearing = self._face_person_bearing()
     front_seen = self._face_front_was_seen()
+    if self._maybe_join_voice(doa):
+      return
     decision = plan_face_turn(
       doa=doa,
       person_bearing=person_bearing,
@@ -2279,6 +2321,40 @@ class Orchestrator:
       self._look_for_speaker(
         decision.turn_deg, int(result.get("dur", 0)), front_seen=front_seen
       )
+
+  def _maybe_join_voice(self, doa) -> bool:
+    """Somebody is talking away from the puppet: roll over to them instead of only turning.
+
+    Not when a person stands right in front of the camera already, and not
+    more often than every ``join.cooldown_s`` seconds.
+    """
+    play = self._play
+    if not self._join_enabled or play is None or not play.allow_motion or play.mode != "idle":
+      return False
+    if self._dancer is not None and self._dancer.active:
+      return False
+    now = time.monotonic()
+    if now - self._join_last_at < self._join_cooldown_s:
+      return False
+    if (
+      doa is None
+      or doa.samples < self._face_min_doa_samples
+      or doa.concentration < self._face_min_doa_concentration
+      or abs(doa.error_deg) > self._join_sector_deg
+    ):
+      return False
+    ingest = self._face_scene
+    if ingest is not None and ingest.scene_age_s() <= self._face_vision_max_age_s:
+      for obj in ingest.latest_scene().get("objects") or []:
+        if isinstance(obj, dict) and str(obj.get("label") or "").lower() == "person":
+          dist = obj.get("dist_m")
+          if isinstance(dist, (int, float)) and dist <= self._join_near_m:
+            return False  # they are right here: turning toward them is enough
+    if not play.start_join(-float(doa.error_deg)):
+      return False
+    self._join_last_at = now
+    self._cancel_face_search("rolling toward the voice")
+    return True
 
   def _best_scene_ingest(self):
     """Prefer the ingest with the newest robot/nav/scene (play or voice)."""
@@ -2452,7 +2528,7 @@ class Orchestrator:
       None,
     )
     user_prompt = self.conversation.draft_user.strip()
-    rolling = self._play is not None and self._play.mode in ("follow", "seek")
+    rolling = self._play is not None and self._play.mode != "idle"
     if motion == "idle" and not rolling:
       logger.info("Ignoring <<idle>> (not following/seeking)")
       motion = None

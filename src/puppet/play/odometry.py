@@ -42,7 +42,12 @@ class OdomTracker:
     gyro_z_sign: float = 1.0,
     gyro_deadband_lsb: int = 8,
     stale_s: float = 1.5,
+    forward_count_sign: float = 1.0,
   ) -> None:
+    # On this chassis the encoder counts go DOWN when it rolls forward. With the
+    # sign wrong the pose moved backwards while the robot drove forwards, and
+    # every map built on it put the obstacles in the wrong place.
+    self.forward_count_sign = 1.0 if float(forward_count_sign) >= 0 else -1.0
     self.meters_per_count = max(1e-6, float(meters_per_count))
     self.wheel_base_m = max(0.02, float(wheel_base_m))
     self.gyro_deg_per_s_per_lsb = float(gyro_deg_per_s_per_lsb)
@@ -62,6 +67,13 @@ class OdomTracker:
     self._samples = 0
     self._move_seq = 0
     self._unstick_until = 0.0
+    # What the gyro reads about the vertical while the robot stands (LSB). On
+    # the robot that is -18 LSB = -0.64 deg/s: more than the deadband, so the
+    # heading ran away by 38 degrees a minute and everything remembered about
+    # the room turned with it. Learnt whenever the wheels stand still, and kept
+    # across resets (it belongs to the sensor, not to the trip).
+    self._gyro_bias: Optional[float] = None
+    self._still_samples = 0
 
   def reset(self) -> None:
     with self._lock:
@@ -73,6 +85,7 @@ class OdomTracker:
       self._last_r = None
       self._g_vec = None
       self._samples = 0
+      self._still_samples = 0
       self._move_seq += 1
 
   def pose(self, *, now: Optional[float] = None) -> Pose2D:
@@ -86,6 +99,11 @@ class OdomTracker:
         live=live,
         samples=self._samples,
       )
+
+  def gyro_bias_dps(self) -> Optional[float]:
+    """The gyro's offset about the vertical in deg/s, None until the robot has stood still once."""
+    with self._lock:
+      return None if self._gyro_bias is None else self._gyro_bias * self.gyro_deg_per_s_per_lsb
 
   def move_seq(self) -> int:
     with self._lock:
@@ -181,8 +199,8 @@ class OdomTracker:
         return Pose2D(self._x, self._y, self._yaw_deg, live=True, samples=self._samples)
 
       dt_s = dt_ms / 1000.0
-      ds_l = dl * self.meters_per_count
-      ds_r = dr * self.meters_per_count
+      ds_l = dl * self.meters_per_count * self.forward_count_sign
+      ds_r = dr * self.meters_per_count * self.forward_count_sign
       ds = 0.5 * (ds_l + ds_r)
 
       yaw_lsb: Optional[float] = None
@@ -194,7 +212,15 @@ class OdomTracker:
         yaw_lsb = float(gz)
 
       if yaw_lsb is not None:
-        eff = 0.0 if abs(yaw_lsb) <= self.gyro_deadband_lsb else yaw_lsb
+        still = dl == 0 and dr == 0 and not payload.get("v_ref") and not payload.get("w_ref")
+        self._still_samples = self._still_samples + 1 if still else 0
+        bias = self._gyro_bias
+        if self._still_samples >= 5 and (bias is None or abs(yaw_lsb - bias) < 60.0):
+          # A quarter of a second without a wheel count: what the gyro reads now is its offset.
+          bias = yaw_lsb if bias is None else bias + 0.05 * (yaw_lsb - bias)
+          self._gyro_bias = bias
+        rate = yaw_lsb - (bias or 0.0)
+        eff = 0.0 if abs(rate) <= self.gyro_deadband_lsb else rate
         dyaw_deg = eff * self.gyro_deg_per_s_per_lsb * self.gyro_z_sign * dt_s
       else:
         dyaw_deg = math.degrees((ds_r - ds_l) / self.wheel_base_m)

@@ -1,4 +1,12 @@
-"""Background play loop: capture scene → policy → timed drive nudges."""
+"""Background play loop.
+
+Two ways of driving. ``smooth`` (the default): eyes streams a scene ten times a
+second and the navigator (nav.py) answers each with a speed and a turn rate
+that the motor controller holds, so the robot moves in one curve and reacts
+while it moves. ``pulse`` (the earlier way, kept as a fallback): ask for one
+picture, decide, send one timed nudge, wait for it to end and for the body to
+come to rest, repeat.
+"""
 
 from __future__ import annotations
 
@@ -9,14 +17,21 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
+from collections import deque
+
 from puppet.mqtt.drive import DriveClient
 from puppet.mqtt.scene import SceneIngest
+from puppet.play.nav import NavCommand, NavConfig, Navigator
 from puppet.play.odometry import OdomTracker
 from puppet.play.policy import DriveNudge, PlayConfig, PlayMemory, plan
 
 logger = logging.getLogger(__name__)
 
 BusyFn = Callable[[], bool]
+
+# Modes in which the wheels are the supervisor's. "roam" and "join" exist only
+# with the smooth navigator.
+DRIVE_MODES = ("follow", "seek", "roam", "join")
 
 
 class PlaySupervisor:
@@ -41,6 +56,8 @@ class PlaySupervisor:
     status_topic: str = "robot/play/status",
     speeds_topic: str = "robot/play/speeds",
     drive_odo_topic: str = "robot/drive/odo",
+    tof_topic: str = "robot/nav/tof",
+    tof_latency_ms: int = 80,
     drive_status_topic: str = "robot/drive/status",
     odom: Optional[OdomTracker] = None,
     odom_period_ms: int = 50,
@@ -49,7 +66,28 @@ class PlaySupervisor:
     announce_fn: Optional[Callable[[str], None]] = None,
     settle_roll_ms: int = 450,
     settle_turn_ms: int = 200,
+    navigator: str = "smooth",
+    nav_config: Optional[NavConfig] = None,
+    hold_fn: Optional[Callable[[], str]] = None,
+    stream_hz: float = 10.0,
+    scene_latency_ms: int = 120,
   ) -> None:
+    self._smooth = str(navigator).strip().lower() != "pulse"
+    self._nav = Navigator(nav_config or NavConfig())
+    self._nav_lock = threading.Lock()
+    self._hold_fn = hold_fn
+    self._stream_hz = max(2.0, min(20.0, float(stream_hz)))
+    self._scene_latency_s = max(0, int(scene_latency_ms)) / 1000.0
+    self._pose_hist: deque[tuple[float, float, float, float]] = deque(maxlen=80)
+    self._nav_seq: Any = None
+    self._nav_reason = ""
+    self._nav_log_at = 0.0
+    self._nav_status_at = 0.0
+    self._nav_zero_sent = 0
+    self._nav_started_at = 0.0
+    self._nav_odo_asked_at = 0.0
+    self._nav_voice_seen: Optional[float] = None
+    self._nav_eyes_busy = False
     self._settle_roll_s = max(0, int(settle_roll_ms)) / 1000.0
     self._settle_turn_s = max(0, int(settle_turn_ms)) / 1000.0
     self._scene = scene
@@ -61,6 +99,10 @@ class PlaySupervisor:
     self.status_topic = status_topic
     self.speeds_topic = speeds_topic
     self.drive_odo_topic = drive_odo_topic
+    # The distance sensor's own stream from eyes (fifteen a second).
+    self.tof_topic = tof_topic
+    self._tof_latency_s = max(0, int(tof_latency_ms)) / 1000.0
+    self._tof_last: Optional[tuple[float, dict[str, Any]]] = None
     self.drive_status_topic = drive_status_topic
     self._odom = odom or OdomTracker()
     self._odom_period_ms = max(20, min(200, int(odom_period_ms)))
@@ -120,9 +162,22 @@ class PlaySupervisor:
         pass
       self._cmd_client = None
 
+  def start_join(self, bearing_left_deg: float) -> bool:
+    """Roll toward a voice heard ``bearing_left_deg`` to the left of straight ahead."""
+    if not self._smooth or not self.allow_motion or self.mode != "idle":
+      return False
+    self.set_mode("join", announce=False)
+    pose = self._odom.pose()
+    with self._nav_lock:
+      # Odometry was just reset for the new mode: the heading starts at zero.
+      self._nav.note_voice(float(bearing_left_deg), 0.0 if not pose.live else pose.yaw_deg, time.monotonic())
+    logger.info("Play join: voice %+.0f° (left positive)", bearing_left_deg)
+    return True
+
   def set_mode(self, mode: str, *, announce: bool = True) -> str:
     mode = (mode or "idle").strip().lower()
-    if mode not in ("idle", "follow", "seek"):
+    allowed = ("idle",) + (DRIVE_MODES if self._smooth else ("follow", "seek"))
+    if mode not in allowed:
       mode = "idle"
     busy = self._is_busy()
     with self._lock:
@@ -139,12 +194,25 @@ class PlaySupervisor:
       if announce and not same and mode == "seek":
         self._pending_announce = "seek"
     if not same:
-      if mode in ("follow", "seek"):
+      if mode in DRIVE_MODES:
         self._odom.reset()
         self._last_capture_move_seq = -1
         self._moved_since_capture = True
         self._drive.set_odometry(True, period_ms=self._odom_period_ms)
+        now = time.monotonic()
+        with self._nav_lock:
+          self._pose_hist.clear()
+          self._nav.reset(mode, now)
+        self._nav_seq = None
+        self._nav_reason = ""
+        self._nav_zero_sent = 0
+        self._nav_started_at = now
+        self._nav_odo_asked_at = now
+        self._nav_voice_seen = None
+        self._nav_eyes_busy = False
       else:
+        if self._smooth and previous in DRIVE_MODES:
+          self._drive.velocity(0, 0)
         self._drive.set_odometry(False)
     if mode == "idle":
       self._idle(force=True)
@@ -195,11 +263,19 @@ class PlaySupervisor:
     )
 
   def path_ahead_clear(self, *, min_m: float = 0.45, timeout_s: float = 2.5) -> bool:
-    """False when the camera sees something right in front of the robot.
+    """False when something is right in front of the robot.
 
-    Without a picture the answer is True: the forward nudge is short, and a
-    camera that is down must not make the robot refuse to move.
+    The distance sensor answers when it is alive: it measures, and it sees the
+    floor in front of the wheels, which the camera looks over. Otherwise one
+    picture is taken. Without either the answer is True: the forward nudge is
+    short, and a camera that is down must not make the robot refuse to move.
     """
+    alive, ahead = self.tof_ahead_m()
+    if alive:
+      if ahead is not None and ahead < min_m:
+        logger.info("Play forward refused: the distance sensor has something %.2f m ahead", ahead)
+        return False
+      return True
     result = self._scene.request_capture(timeout_s=timeout_s)
     if not result.get("ok"):
       logger.info("Play forward: no picture (%s) — not checking the path", result.get("error"))
@@ -245,6 +321,8 @@ class PlaySupervisor:
       c.subscribe(self.speeds_topic, qos=1)
       if self.drive_odo_topic:
         c.subscribe(self.drive_odo_topic, qos=0)
+      if self.tof_topic:
+        c.subscribe(self.tof_topic, qos=0)
       if self.drive_status_topic:
         c.subscribe(self.drive_status_topic, qos=0)
 
@@ -257,10 +335,17 @@ class PlaySupervisor:
         return
       topic = msg.topic or ""
       if topic == self.drive_odo_topic:
-        self._odom.update_kalman(payload)
+        pose = self._odom.update_kalman(payload)
+        self._on_odometry(payload, pose)
+        return
+      if topic == self.tof_topic:
+        self._on_tof(payload)
         return
       if topic == self.drive_status_topic:
         self._odom.update_status(payload)
+        if payload.get("event") == "stall":
+          with self._nav_lock:
+            self._nav.note_stall()
         return
       if topic == self.speeds_topic:
         self.apply_speeds(payload)
@@ -275,7 +360,7 @@ class PlaySupervisor:
       if mode in ("stop", "idle"):
         with self._lock:
           self._pending_announce = "stop_dance"
-      if mode in ("stop", "idle", "follow", "seek", "back", "forward"):
+      if mode in ("stop", "idle", "back", "forward") + DRIVE_MODES[:3]:
         if mode == "back":
           self.backup_once()
         elif mode == "forward":
@@ -295,10 +380,166 @@ class PlaySupervisor:
   def _publish_status(self) -> None:
     if self._cmd_client is None:
       return
+    status = self.status()
+    if self._smooth and status.get("mode") in DRIVE_MODES:
+      # Tells eyes to send a scene for every frame instead of waiting to be asked.
+      status["stream"] = True
+      status["stream_hz"] = self._stream_hz
     try:
-      self._cmd_client.publish(self.status_topic, json.dumps(self.status()), qos=0)
+      self._cmd_client.publish(self.status_topic, json.dumps(status), qos=0)
     except Exception:
       pass
+
+  # ------------------------------------------------------------- smooth driving
+
+  def _on_odometry(self, payload: dict[str, Any], pose) -> None:
+    """Wheel and gyro sample from the motor controller (MQTT thread, 20 a second)."""
+    if not self._smooth or self.mode not in DRIVE_MODES:
+      return
+    now = time.monotonic()
+    with self._nav_lock:
+      self._pose_hist.append((now, pose.x, pose.y, pose.yaw_deg))
+      self._nav.ingest_odo(payload, pose.yaw_deg, now)
+
+  def _on_tof(self, payload: dict[str, Any]) -> None:
+    """A frame of the distance sensor (MQTT thread, fifteen a second)."""
+    now = time.monotonic()
+    self._tof_last = (now, payload)
+    if not self._smooth or self.mode not in DRIVE_MODES:
+      return
+    with self._nav_lock:
+      at = self._pose_at(now - self._tof_latency_s)
+      if at is not None:
+        self._nav.ingest_tof(payload, at[0], at[1], at[2], now)
+
+  def tof_ahead_m(self, max_age_s: float = 0.5) -> tuple[bool, Optional[float]]:
+    """(the sensor is alive, nearest thing in the robot's path or None when it is clear)."""
+    last = self._tof_last
+    if last is None or time.monotonic() - last[0] > max_age_s:
+      return False, None
+    ahead = last[1].get("ahead_m")
+    return True, float(ahead) if isinstance(ahead, (int, float)) else None
+
+  def _pose_at(self, when: float) -> Optional[tuple[float, float, float]]:
+    """Where the robot was when a picture was taken (the newest sample not after it)."""
+    best = None
+    for t, x, y, yaw in self._pose_hist:
+      if t <= when or best is None:
+        best = (x, y, yaw)
+      else:
+        break
+    return best
+
+  def _nav_tick(self, mode: str) -> None:
+    now = time.monotonic()
+    why_hold = ""
+    if self._hold_fn is not None:
+      try:
+        why_hold = str(self._hold_fn() or "")
+      except Exception:
+        why_hold = ""
+    elif self._is_busy():
+      why_hold = "think"
+    eyes_busy = why_hold == "think"  # speech recognition and the LLM want the GPU to themselves
+    if eyes_busy != self._nav_eyes_busy:
+      self._nav_eyes_busy = eyes_busy
+      with self._lock:
+        self._status = {**self._status, "mode": mode, "busy": eyes_busy}
+      self._publish_status()
+
+    pose = self._odom.pose()
+    if not pose.live:
+      # The wheel stream is not up (yet): ask again now and then, and stand still.
+      if now - self._nav_odo_asked_at > 1.5:
+        self._nav_odo_asked_at = now
+        self._drive.set_odometry(True, period_ms=self._odom_period_ms)
+        if now - self._nav_started_at > 3.0:
+          logger.warning("Play %s: no wheel odometry from the drive bridge — standing still", mode)
+      return
+
+    scene = self._scene.latest_scene()
+    age = self._scene.scene_age_s()
+    voice = None
+    if self._heading_fn is not None and mode == "follow":
+      try:
+        voice = self._heading_fn()
+      except Exception:
+        voice = None
+    with self._nav_lock:
+      if scene.get("stream") and scene.get("seq") != self._nav_seq and age < 1.0:
+        self._nav_seq = scene.get("seq")
+        taken = now - age - self._scene_latency_s
+        at = self._pose_at(taken) or (pose.x, pose.y, pose.yaw_deg)
+        self._nav.ingest_scene(scene, at[0], at[1], at[2], now - age)
+      if voice is not None and voice != self._nav_voice_seen:
+        self._nav_voice_seen = voice
+        self._nav.note_voice(-float(voice), pose.yaw_deg, now)  # heading_fn: positive = right
+      cmd = self._nav.step(pose.x, pose.y, pose.yaw_deg, now, hold=bool(why_hold))
+      snap = self._nav.snapshot()
+
+    if cmd.event is None:
+      self._send_velocity(cmd)
+    person = snap.get("person_m")
+    status = {
+      "mode": mode,
+      "reason": cmd.reason,
+      "cmd": "vw",
+      "v": round(cmd.v_mps, 2),
+      "w": round(cmd.w_dps),
+      "person_m": person,
+      "closest_m": scene.get("closest_m"),
+      "tof_ahead_m": snap.get("tof_ahead_m"),
+      "busy": eyes_busy,
+      "nav": snap,
+      "ts": time.time(),
+    }
+    with self._lock:
+      self._status = status
+    changed = cmd.reason != self._nav_reason
+    if changed or now - self._nav_log_at >= 2.0:
+      self._nav_log_at = now
+      logger.info(
+        "Play %s → %s v=%.2f m/s w=%+.0f°/s pose=%.2f,%.2f yaw=%.0f closest=%s tof=%s person=%s hits=%s track=%s",
+        mode,
+        cmd.reason,
+        cmd.v_mps,
+        cmd.w_dps,
+        pose.x,
+        pose.y,
+        pose.yaw_deg,
+        scene.get("closest_m"),
+        snap.get("tof_ahead_m"),
+        person,
+        snap.get("hits"),
+        snap.get("turn_track"),
+      )
+    if changed or now - self._nav_status_at >= 1.0:
+      self._nav_status_at = now
+      self._publish_status()
+    self._nav_reason = cmd.reason
+
+    if cmd.event is not None:
+      logger.info("Play %s ended: %s", mode, cmd.event)
+      self._drive.velocity(0, 0)
+      self.set_mode("idle", announce=False)
+      if self._announce_fn is not None and cmd.event != "arrived":
+        try:
+          self._announce_fn("stuck" if cmd.event == "stuck_giveup" else cmd.event)
+        except Exception:
+          logger.exception("Play announce failed (%s)", cmd.event)
+
+  def _send_velocity(self, cmd: NavCommand) -> None:
+    if not self.allow_motion:
+      return
+    if cmd.v_mps == 0.0 and cmd.w_dps == 0.0:
+      # A few zeros ramp the chassis down; after that the controller is at rest.
+      self._nav_zero_sent += 1
+      if self._nav_zero_sent > 5:
+        return
+    else:
+      self._nav_zero_sent = 0
+    self._drive.velocity(cmd.v_mps / self._nav.cfg.meters_per_count, cmd.w_dps)
+    self._last_cmd = "vw"
 
   def _is_busy(self) -> bool:
     return self._busy_fn is not None and bool(self._busy_fn())
@@ -367,9 +608,33 @@ class PlaySupervisor:
 
   def _run(self) -> None:
     last_busy: Optional[bool] = None
-    while not self._stop.wait(self._tick_s):
+    while True:
+      with self._lock:
+        driving = self._smooth and self._mode in DRIVE_MODES
+      if self._stop.wait(1.0 / self._stream_hz if driving else self._tick_s):
+        break
       with self._lock:
         mode = self._mode
+      if self._smooth and mode in DRIVE_MODES:
+        kind = self.take_pending_announce()
+        if kind:
+          # The count before hide and seek: stand still while it is spoken.
+          self._drive.velocity(0, 0)
+          if self._announce_fn is not None:
+            try:
+              self._announce_fn(kind)
+            except Exception:
+              logger.exception("Play announce failed (%s)", kind)
+          with self._nav_lock:
+            self._nav.reset(mode, time.monotonic())
+          continue
+        try:
+          self._nav_tick(mode)
+        except Exception:
+          logger.exception("Play navigator tick failed — stopping")
+          self._drive.velocity(0, 0)
+          self.set_mode("idle", announce=False)
+        continue
       busy = self._is_busy()
       if mode in ("follow", "seek") and busy != last_busy:
         last_busy = busy

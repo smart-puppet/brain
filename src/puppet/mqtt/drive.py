@@ -104,6 +104,26 @@ class DriveClient:
     """Stop the current segment without latching estop."""
     return self.publish_cmd({"cmd": "idle"})
 
+  def velocity(self, v_counts_s: float, w_deg_s: float, *, ttl_ms: Optional[int] = None) -> dict[str, Any]:
+    """Hold a forward speed (encoder counts/s) and a turn rate (deg/s, left positive).
+
+    The motor controller ramps to them and keeps them until the next call; a
+    call that is not repeated within ``ttl_ms`` stops the robot, so this is
+    sent about ten times a second while driving. (0, 0) ramps down to rest.
+    """
+    if self._client is None:
+      return {"ok": False, "error": self._error or "mqtt not connected"}
+    v = int(round(v_counts_s))
+    w = int(round(w_deg_s))
+    body = {"cmd": "vw", "v": v, "w": w, "ttl": int(ttl_ms if ttl_ms is not None else self.ttl_ms)}
+    try:
+      self._client.publish(self.cmd_topic, json.dumps(body), qos=0)
+    except Exception as exc:  # noqa: BLE001
+      return {"ok": False, "error": str(exc)}
+    if v or w:
+      self.moving_until = time.monotonic() + body["ttl"] / 1000.0
+    return {"ok": True, "published": body}
+
   def set_odometry(self, enabled: bool, *, period_ms: int = 50) -> dict[str, Any]:
     """Enable/disable MCU ``KAL`` encoder+IMU streaming on robot/drive/odo."""
     body: dict[str, Any] = {"cmd": "kal", "on": 1 if enabled else 0}

@@ -50,6 +50,43 @@ mqtt:
 play:
   enabled: true
   allow_motion: true          # set false to keep voice intents but never roll
+  # How follow, hide and seek, roam and "go to the voice" drive.
+  # smooth: eyes streams a scene 10 times a second and the navigator answers
+  #         each with a speed and a turn rate held by the motor controller
+  #         (needs drive firmware with the VW command).
+  # pulse:  the earlier way: one picture, one timed nudge, wait, repeat.
+  navigator: smooth
+  stream_hz: 10
+  scene_latency_ms: 120       # age of a picture when its scene arrives (camera + inference)
+  nav:
+    # The motor controller's velocity mode tops out at 2000 counts/s = 0.16 m/s.
+    cruise_mps: 0.15          # speed with room ahead; slower near things
+    follow_max_mps: 0.16
+    reverse_mps: 0.08
+    max_turn_dps: 60
+    pivot_dps: 28             # turning on the spot to find a way on (faster, it sweeps past the opening)
+    spin_dps: 38              # looking round (hide and seek, lost the person)
+    # Distances are true metres since the distance sensor, measured from the
+    # point the robot turns about (between the wheels).
+    # (Before the sensor the depth network read about 1.6 times too far: the
+    # old 0.45 m stop distance was 0.28 m in the room.)
+    radius_m: 0.11            # half the width of the puppet (22 cm, measured)
+    margin_m: 0.07            # extra room kept on each side
+    sensor_forward_m: 0.10    # camera and distance sensor sit this far ahead of that point (measured)
+    stop_m: 0.30              # never roll with something this near straight ahead (20 cm from the puppet's front)
+    slow_m: 0.9               # full speed only with this much room
+    memory_s: 30              # how long an obstacle that left the picture is remembered
+    tof_stop_m: 0.18          # distance sensor: never roll forward with something this near it, in the path
+    follow_stop_m: 0.9        # distance kept to the person followed
+    found_m: 2.2              # hide and seek: a person this near is found
+    seek_giveup_s: 180
+    escape_max: 4             # tries to get free before asking for help
+  # Roll toward somebody who talks from elsewhere in the room (see nav.py "join").
+  join:
+    enabled: true
+    cooldown_s: 20            # not more often than this
+    sector_deg: 110           # only voices within this angle of straight ahead (further back the direction is unreliable)
+    near_m: 1.6               # a person the camera sees this near is already "here"
   tick_s: 0.15
   # Wait this long after a move before the next picture. On the robot, pictures
   # taken 150 ms after a forward roll read "person at 0.5 m, floor blocked"
@@ -59,11 +96,16 @@ play:
   capture_timeout_s: 8
   odom:
     period_ms: 50             # MCU KAL stream period during follow/seek (20 Hz)
-    meters_per_count: 0.00028 # Balboa 32U4 wheel encoders (~80mm wheel)
-    wheel_base_m: 0.105
+    # Distance per encoder count. 0.0000813 = 80 mm wheel / (12 counts x 75.81:1
+    # motor x 51:15 gears). Checked on the robot: a full turn on the spot by the
+    # gyro is 4475 counts per wheel, which fits a 116 mm track without slip. The
+    # earlier 0.00028 made the robot believe it rolled 3.4 times as far as it did.
+    meters_per_count: 0.0000813
+    wheel_base_m: 0.116
     gyro_deg_per_s_per_lsb: 0.035  # LSM6DS33 CTRL2_G ±1000 dps
     gyro_z_sign: 1.0          # flip to -1.0 if left turn produces negative gz
     gyro_deadband_lsb: 8
+    forward_count_sign: -1    # the encoder counts go down when this chassis rolls forward
   follow:
     stop_m: 1.5               # stay at least this far behind the person
     obstacle_m: 0.8           # hard stop if something else is closer (furniture faces sit ~0.6 m)

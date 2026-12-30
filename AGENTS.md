@@ -74,6 +74,41 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   policy (`src/puppet/play/policy.py`, `stations.py`) against it, then try on
   the robot; it is a model, not the living room.
 
+## Camera, distance sensor, calibration
+
+- A VL53L8CX time-of-flight sensor (8 x 8 zones, 45 degrees) sits under the
+  camera on I2C bus 7, address 0x29, shared with the mouth board. It needs 5 V
+  on VIN; on 3.3 V it never answers. Eyes owns it (`eyes/nav/tof.py`, native
+  reader built from `eyes/tof/` with `make`), corrects the depth network's
+  distances with it and puts both into `ranges` of `robot/nav/scene`; the
+  sensor's own frames go out on `robot/nav/tof` (`ahead_m`, `cliff_m`).
+- The Calibrate button of the HMI (`POST /api/calibrate`) needs the 200 mm
+  ChArUco board flat on the floor about 1 m ahead and some light; the result
+  is `eyes/calibration.json` (not in git). The inputs of the last run are in
+  `/tmp/eyes_calibration/` on the robot.
+- `play.nav` distances are true metres from the point between the wheels:
+  the puppet is 22 cm wide, camera and sensor look out 10 cm ahead of it.
+- The navigator simulation models the sensor too. Eyes tests:
+  `cd ~/Projects/01-Puppet/eyes && python3 -m pytest tests debug_web -q`.
+- Restart eyes with `kill -9 $(pgrep -f "^/usr/bin/python3 app.py")`
+  (systemd brings it back; there is no sudo). Never `pkill -f` a pattern that
+  the command line itself contains: it kills the shell that runs it.
+
+## Open on the robot (30.12.2026, the battery ran out mid-test)
+
+- Free roaming works with camera and distance sensor (4.3 m in 90 s in a
+  cluttered room) but rolls slowly, 0.06 m/s in the middle. Two changes were
+  planned and not tried: weigh open room more in the heading cost of `_steer`
+  when exploring (the `10.0 * clear` term, try 25), and reach full speed with
+  less room ahead (`play.nav.slow_m` 0.9, try 0.65).
+- The last navigator fix (no turn-rate smoothing coming out of a turn on the
+  spot) is committed but was never on the robot: deploy brain and eyes from
+  git, then calibrate once (`eyes/calibration.json` stays on the robot).
+- Not driven for real since the sensor: follow, hide and seek, going toward a
+  voice. Step-down detection has never met a real step.
+- The drive repository on the robot has the velocity-mode firmware and bridge
+  uncommitted.
+
 ## Things that bite
 
 - Never change files under the robot's `.venv` or `build/` while the brain runs
