@@ -94,7 +94,7 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   (systemd brings it back; there is no sudo). Never `pkill -f` a pattern that
   the command line itself contains: it kills the shell that runs it.
 
-## Open on the robot (30.12.2026, the battery ran out mid-test)
+## Open on the robot (31.12.2026: the wheels have not turned since 30.12.)
 
 - Free roaming works with camera and distance sensor (4.3 m in 90 s in a
   cluttered room) but rolls slowly, 0.06 m/s in the middle. Two changes were
@@ -102,12 +102,16 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   when exploring (the `10.0 * clear` term, try 25), and reach full speed with
   less room ahead (`play.nav.slow_m` 0.9, try 0.65).
 - The last navigator fix (no turn-rate smoothing coming out of a turn on the
-  spot) is committed but was never on the robot: deploy brain and eyes from
-  git, then calibrate once (`eyes/calibration.json` stays on the robot).
+  spot) is on the robot now but has never driven. Calibrate once before
+  driving (`eyes/calibration.json` stays on the robot).
 - Not driven for real since the sensor: follow, hide and seek, going toward a
   voice. Step-down detection has never met a real step.
-- The drive repository on the robot has the velocity-mode firmware and bridge
-  uncommitted.
+- The eye displays have only been checked from the log (moods at the right
+  moments), not by looking at them during a conversation. The Hase profile
+  (de_2, fr_2) has not been spoken with on the robot.
+- Stories, songs and the voice are still Elmo's in every profile.
+- wink has no GitHub repository yet: `git push -u origin main` in
+  `~/Projects/01-Puppet/wink` once `smart-puppet/wink` exists.
 
 ## Eye displays and personas
 
