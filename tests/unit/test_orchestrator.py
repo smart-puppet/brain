@@ -1356,8 +1356,8 @@ def test_main_sigusr1_returns_restart_exit_code(monkeypatch: pytest.MonkeyPatch)
   closed: list[bool] = []
 
   class FakeOrch:
-    def __init__(self, cfg: dict) -> None:
-      del cfg
+    def __init__(self, cfg: dict, eyes=None) -> None:
+      del cfg, eyes
 
     def run(self) -> None:
       os.kill(os.getpid(), signal.SIGUSR1)

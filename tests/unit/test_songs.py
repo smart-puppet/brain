@@ -163,12 +163,12 @@ def test_song_request_announces_sings_and_remembers(tmp_path: Path) -> None:
   orch._start_generation()
   _wait_for_generation(orch)
 
-  assert spoken[:2] == ["Oh ja!", "Elmo singt dir ein Lied."]
+  assert spoken[:2] == ["Oh ja!", "Ein Lied für dich."]
   assert spoken[2] in ("Es heißt: Elmo ist ein Monster.", "Es heißt: Kleiner Stern.")
   assert spoken[3] in (CLIP_MARK + "s01", CLIP_MARK + "s02")
   assert spoken[4] == "Hat dir das Lied gefallen?"
   assert json.loads((tmp_path / "songs" / "read_mia.json").read_text())["read"] == [spoken[3][1:]]
-  assert orch.conversation.messages[-1].content.startswith("Elmo hat das Lied")
+  assert orch.conversation.messages[-1].content.startswith("Ich habe das Lied")
   # The recording is what the speaker gets for that phrase.
   chunks = list(orch._song_clip(spoken[3]))
   assert chunks and isinstance(chunks[0], TtsChunk) and chunks[0].continuous

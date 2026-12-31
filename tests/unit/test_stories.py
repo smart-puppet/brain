@@ -135,13 +135,13 @@ def test_story_request_is_read_from_the_library_not_improvised(tmp_path: Path) -
   _wait_for_generation(orch)
 
   text = " ".join(spoken)
-  assert "Elmo erzählt dir eine Geschichte" in text
+  assert "Eine Geschichte für dich" in text
   assert ("Elmo hat einen roten Ball." in text) or ("Die Ente macht quak." in text)
   assert text.rstrip().endswith("Hat dir die Geschichte gefallen?")
   assert type(llm).calls == 0
   assert (tmp_path / "read_mia.json").is_file()  # told to the end
   # The history keeps a short note, not the whole text.
-  assert orch.conversation.messages[-1].content.startswith("Elmo hat die Geschichte")
+  assert orch.conversation.messages[-1].content.startswith("Ich habe die Geschichte")
   assert orch.conversation.messages[-2].content == "Erzähl mir eine Geschichte!"
 
 

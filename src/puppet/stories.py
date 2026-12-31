@@ -61,8 +61,8 @@ _MORE = {
   "en": r"\b(another|one more|again|more)\b",
 }
 _INTRO = {
-  "de": "Oh ja! Elmo erzählt dir eine Geschichte. Sie heißt: {title}.",
-  "fr": "Oh oui ! Elmo te raconte une histoire. Elle s'appelle : {title}.",
+  "de": "Oh ja! Eine Geschichte für dich. Sie heißt: {title}.",
+  "fr": "Oh oui ! Une histoire pour toi. Elle s'appelle : {title}.",
   "en": "Oh yes! Here comes a story. It is called: {title}.",
 }
 _OUTRO = {
@@ -71,9 +71,9 @@ _OUTRO = {
   "en": "The end. Did you like the story?",
 }
 _SUMMARY = {
-  "de": "Elmo hat die Geschichte „{title}“ vorgelesen. {gist}",
-  "fr": "Elmo a lu l'histoire « {title} ». {gist}",
-  "en": 'Elmo read the story "{title}". {gist}',
+  "de": "Ich habe die Geschichte „{title}“ vorgelesen. {gist}",
+  "fr": "J'ai lu l'histoire « {title} ». {gist}",
+  "en": 'I read the story "{title}". {gist}',
 }
 
 

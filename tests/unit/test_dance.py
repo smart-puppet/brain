@@ -183,7 +183,7 @@ def test_dance_request_sings_a_song_and_dances_while_it_plays(tmp_path: Path) ->
   orch._start_generation()
   _wait_for_generation(orch)
 
-  assert spoken[0] == "Juhu!" and "tanzt und singt" in spoken[1]
+  assert spoken[0] == "Juhu!" and "getanzt und gesungen" in spoken[1]
   assert CLIP_MARK + "s01" in spoken
   assert dancing_at[CLIP_MARK + "s01"] is True  # dancing while the song plays
   assert dancing_at[spoken[0]] is False  # not during the announcement
@@ -202,7 +202,7 @@ def test_dance_without_songs_wiggles_for_a_few_seconds(tmp_path: Path) -> None:
   time.sleep(0.6)
   assert not orch._dancer.active
   assert len([m for m in wheels.moves if m[0].startswith("turn")]) >= 2
-  assert "tanzt" in orch.conversation.messages[-1].content
+  assert "tanze" in orch.conversation.messages[-1].content
 
 
 def test_dance_request_with_motion_off_goes_to_the_llm(tmp_path: Path) -> None:
@@ -218,7 +218,7 @@ def test_hmi_button_starts_a_dance_and_cancel_stops_it(tmp_path: Path) -> None:
   orch, wheels = _dance_orch(tmp_path, songs=False)
   orch._announce_play_event("dance")
   _wait_for_generation(orch)
-  assert orch.conversation.messages[-2].content == "Tanz, Elmo!"
+  assert orch.conversation.messages[-2].content == "Tanz mit mir!"
   assert orch._dancer.active or wheels.moves
   orch._dancer.start(bpm=600, duration_s=30.0)
   orch._announce_play_event("stop_dance")
@@ -294,7 +294,7 @@ def test_elmo_dances_to_every_song_he_sings(tmp_path: Path) -> None:
   orch.conversation.draft_user = "Sing mir ein Lied!"  # a song, not a dance, was asked for
   orch._start_generation()
   _wait_for_generation(orch)
-  assert "Elmo singt dir ein Lied." in spoken  # announced as a song
+  assert "Ein Lied für dich." in spoken  # announced as a song
   assert dancing_at[CLIP_MARK + "s01"] is True
   assert not orch._dancer.active
   assert wheels.offset_ms() == 0

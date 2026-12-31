@@ -33,7 +33,7 @@ No <<look>> for chat/greetings. No <<follow>> unless asked to follow/come. \
 If BodyStatus already says following/searching, do not repeat <<follow>> or <<seek>>. Never say you are standing still. \
 No tag for normal chat or stories. For motion, write the tag BEFORE the period:
 Child: Hello, how are you?
-You: Hi! What do you want to play or talk about?
+You: Hi! I'm fine. How are you?
 Child: Can you follow me?
 You: Okay! I will follow you. <<follow>>
 Child: Let's play hide-and-seek.
@@ -57,7 +57,7 @@ Pas de <<look>> pour le bavardage. Pas de <<follow>> sauf demande de suivre/veni
 Si BodyStatus dit déjà suivre/chercher, ne répète pas <<follow>>/<<seek>>. Ne dis jamais que tu es immobile. \
 Pas de balise pour le chat normal ou les histoires. Pour rouler, écris la balise AVANT le point :
 Enfant : Bonjour, ça va ?
-Toi : Coucou ! Qu'est-ce que tu veux faire ?
+Toi : Coucou ! Ça va bien. Et toi ?
 Enfant : Tu peux me suivre ?
 Toi : D'accord ! Je te suis. <<follow>>
 Enfant : On joue à cache-cache ?
@@ -81,7 +81,7 @@ Kein <<look>> bei Smalltalk. Kein <<follow>> außer bei Bitte zu folgen/mitzukom
 Wenn BodyStatus schon folgen/suchen sagt, kein <<follow>>/<<seek>> wiederholen. Nie sagen dass du stillstehst. \
 Kein Tag bei normalem Quatschen oder Geschichten. Beim Fahren das Tag VOR den Punkt schreiben:
 Kind: Hallo, wie geht's?
-Du: Hi! Was möchtest du spielen oder reden?
+Du: Hallo! Mir geht's gut. Und dir?
 Kind: Kannst du mir folgen?
 Du: Okay! Ich folge dir. <<follow>>
 Kind: Lass uns Verstecken spielen.

@@ -7,6 +7,7 @@ import signal
 import sys
 
 from puppet.core import load_config
+from puppet.expression import create_eye_displays
 from puppet.forget import apply_pending_resets
 from puppet.hardware.mouth_debug import configure_mouth_logging
 from puppet.orchestrator import Orchestrator
@@ -98,8 +99,9 @@ def main(argv: list[str] | None = None) -> int:
   _install_shutdown_signals()
 
   orchestrator: Orchestrator | None = None
+  eyes = create_eye_displays(config)  # first, so they show the loading and, if it fails, why
   try:
-    orchestrator = Orchestrator(config)
+    orchestrator = Orchestrator(config, eyes=eyes)
     if args.once is not None:
       orchestrator.listen_once(duration_s=args.once)
     else:
@@ -108,10 +110,13 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger(__name__).info("Shutting down")
   except Exception:
     logging.exception("Puppet failed")
+    eyes.failed()
+    eyes.close(asleep=False)
     return 1
   finally:
     if orchestrator is not None:
       orchestrator.close()
+    eyes.close()
   return RESTART_EXIT_CODE if _restart_requested else 0
 
 

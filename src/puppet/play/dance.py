@@ -53,16 +53,16 @@ _AGAIN = {
   "en": r"\b(again|more|another|one more)\b",
 }
 _WITH_SONG = {
-  "de": ("Juhu! Elmo tanzt und singt: {title}.", "Tanzen macht so viel Spaß! Tanzt du mit Elmo?"),
-  "fr": ("Youpi ! Elmo danse et chante : {title}.", "Danser, c'est trop bien ! Tu danses avec Elmo ?"),
-  "en": ("Yay! Elmo dances and sings: {title}.", "Dancing is so much fun! Will you dance with Elmo?"),
+  "de": ("Juhu! Jetzt wird getanzt und gesungen: {title}.", "Tanzen macht so viel Spaß! Tanzt du mit?"),
+  "fr": ("Youpi ! On danse et on chante : {title}.", "Danser, c'est trop bien ! Tu danses avec moi ?"),
+  "en": ("Yay! Time to dance and sing: {title}.", "Dancing is so much fun! Will you dance with me?"),
 }
 _NO_SONG = {
-  "de": "Juhu! Elmo tanzt! Schau mal, links und rechts, links und rechts! Tanzt du mit?",
-  "fr": "Youpi ! Elmo danse ! Regarde, à gauche, à droite, à gauche, à droite ! Tu danses avec moi ?",
-  "en": "Yay! Elmo is dancing! Look, left and right, left and right! Will you dance too?",
+  "de": "Juhu! Ich tanze! Schau mal, links und rechts, links und rechts! Tanzt du mit?",
+  "fr": "Youpi ! Je danse ! Regarde, à gauche, à droite, à gauche, à droite ! Tu danses avec moi ?",
+  "en": "Yay! I am dancing! Look, left and right, left and right! Will you dance too?",
 }
-_BUTTON = {"de": "Tanz, Elmo!", "fr": "Danse, Elmo !", "en": "Dance, Elmo!"}
+_BUTTON = {"de": "Tanz mit mir!", "fr": "Danse avec moi !", "en": "Dance with me!"}
 
 
 def _lang(language: str) -> str:

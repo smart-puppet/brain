@@ -77,8 +77,8 @@ _MORE = {
   "en": r"\b(another|one more|again|more)\b",
 }
 _INTRO = {
-  "de": "Oh ja! Elmo singt dir ein Lied. Es heißt: {title}.",
-  "fr": "Oh oui ! Elmo te chante une chanson. Elle s'appelle : {title}.",
+  "de": "Oh ja! Ein Lied für dich. Es heißt: {title}.",
+  "fr": "Oh oui ! Une chanson pour toi. Elle s'appelle : {title}.",
   "en": "Oh yes! Here comes a song. It is called: {title}.",
 }
 _OUTRO = {
@@ -87,9 +87,9 @@ _OUTRO = {
   "en": "Did you like the song?",
 }
 _SUMMARY = {
-  "de": "Elmo hat das Lied „{title}“ gesungen.",
-  "fr": "Elmo a chanté la chanson « {title} ».",
-  "en": 'Elmo sang the song "{title}".',
+  "de": "Ich habe das Lied „{title}“ gesungen.",
+  "fr": "J'ai chanté la chanson « {title} ».",
+  "en": 'I sang the song "{title}".',
 }
 
 

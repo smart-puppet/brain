@@ -78,9 +78,9 @@ _SEEK_START = {
   "en": "Oh yes! Hide and seek! Hide well!",
 }
 _BLOCKED = {
-  "de": "Oh! Da ist etwas im Weg. Elmo kann nicht weiter vor.",
-  "fr": "Oh ! Il y a quelque chose devant. Elmo ne peut pas avancer.",
-  "en": "Oh! Something is in the way. Elmo cannot go further.",
+  "de": "Oh! Da ist etwas im Weg. Ich kann nicht weiter vor.",
+  "fr": "Oh ! Il y a quelque chose devant. Je ne peux pas avancer.",
+  "en": "Oh! Something is in the way. I cannot go further.",
 }
 
 

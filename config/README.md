@@ -45,6 +45,23 @@ Profile files: `config/profiles/respeaker.yaml`, `config/profiles/regular-mic.ya
 | `vad.yaml` | Silero model + silence timing | LLM fires too early / too late |
 | `puppet.yaml` | Turn timing, echo guards, jaw servo | Lip sync, conversation flow, servo wiring |
 
+## Eye displays (`puppet.yaml` → `wink`)
+
+Two round displays on an ESP32 (the wink project). The brain shows the loading
+ring while it starts, then a feeling read from what is said; see
+`src/puppet/expression/`.
+
+| Key | Default | Purpose |
+|-----|---------|---------|
+| `enabled` | `true` | Drive the eyes when they are plugged in |
+| `port` | `auto` | `auto` finds an ESP32 board by its USB chip; or a path such as `/dev/wink` |
+| `watchdog_s` | `15` | The eyes show "no link" when the brain is silent this long |
+| `drowsy_after_s` / `asleep_after_s` | `180` / `600` | Sleepy, then asleep, when nobody talks to the puppet |
+| `style`, `colors` | unset | `toon` / `neon` / `puppet` and `iris`, `lid`, `sclera`, `bg`; unset keeps what is saved on the ESP32 |
+
+A language profile can carry `persona_name` (what the child calls the puppet)
+and its own look under `eyes:` (`style`, `colors`).
+
 ## Vision MQTT (`default.yaml` → `mqtt`)
 
 | Key | Default | Meaning |

@@ -26,6 +26,7 @@ from puppet.core.audio.alsa_latency import configure_low_latency_alsa_output, en
 from puppet.core.config import get_ready_listen_prompt, language_locale
 from puppet.core.events import EventBus
 from puppet.core.types import Conversation, PipelineState, TranscriptSegment
+from puppet.expression import ExpressionDirector, EyeDisplays, create_eye_displays
 from puppet.llm.base import LlmBackend
 from puppet.llm import create_llm
 from puppet.orchestrator.face import (
@@ -84,6 +85,7 @@ class Orchestrator:
     llm: LlmBackend | None = None,
     tts: TtsBackend | None = None,
     vad: VoiceActivityDetector | None = None,
+    eyes: EyeDisplays | None = None,
   ) -> None:
     self.config = config
     self.bus = bus or EventBus()
@@ -104,11 +106,29 @@ class Orchestrator:
     puppet_cfg = config.get("puppet", {})
     vad_cfg = config.get("vad", {})
 
+    # The eye displays show how far loading is, then what the puppet feels.
+    wink_cfg = config.get("wink", {}) or {}
+    language_active = str((config.get("language") or {}).get("active") or "en")
+    self._eyes = eyes or create_eye_displays(config)
+    self._expression = ExpressionDirector(
+      self.bus,
+      self._eyes,
+      language=language_active,
+      drowsy_after_s=float(wink_cfg.get("drowsy_after_s", 180.0)),
+      asleep_after_s=float(wink_cfg.get("asleep_after_s", 600.0)),
+    )
+    profile = ((config.get("language") or {}).get("profiles") or {}).get(language_active) or {}
+    self._persona_name = str(profile.get("persona_name") or "").strip()
+
+    self._eyes.loading(0.1, "voice")
     self.tts = tts or create_tts(config)
     # Load LLM before STT: parakeet on CUDA leaves too little VRAM for Ternary-Bonsai.
+    self._eyes.loading(0.3, "brain")
     self.llm = llm or create_llm(config)
+    self._eyes.loading(0.7, "ears")
     self.stt = stt or create_stt(config)
     self._vad = vad or create_vad(config)
+    self._eyes.loading(0.9, "sound")
 
     self._memory_store = None
     self._memory_idle_s = float(llm_cfg.get("memory_idle_s", 30.0))
@@ -1677,6 +1697,7 @@ class Orchestrator:
     self._story_being_told = None
     self._song_being_sung = None
     self._dance_turn = False
+    prompt = self._as_elmo(prompt)  # the request patterns below know the puppet as "Elmo"
     previous_reply = self._last_assistant_text()
     scripted: str | list[str] | None = None
     language = str((self.config.get("stt") or {}).get("language", "de"))
@@ -1750,6 +1771,13 @@ class Orchestrator:
     )
     self.bus.emit("generation_started", draft=self.conversation.draft_user, epoch=epoch)
 
+  def _as_elmo(self, text: str) -> str:
+    """The text with this persona's name ("Hase") replaced by the one the request patterns were written for."""
+    name = self._persona_name
+    if not name or name.lower() == "elmo":
+      return text
+    return re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "Elmo", text or "", flags=re.IGNORECASE)
+
   def _dance_ready(self) -> bool:
     """True when the puppet may dance (drive connected, motion allowed, dance enabled)."""
     if self._dancer is None and self._drive is not None:
@@ -1773,7 +1801,7 @@ class Orchestrator:
     and stops with it like in a requested dance.
     """
     language = str((self.config.get("stt") or {}).get("language", "de"))
-    if self._dance_turn or not self._dance_ready() or not says_it_dances(spoken, language):
+    if self._dance_turn or not self._dance_ready() or not says_it_dances(self._as_elmo(spoken), language):
       return
     if self._play is not None and self._play.mode != "idle":
       return  # following or seeking: the wheels are busy
@@ -2674,6 +2702,7 @@ class Orchestrator:
       return
     self._recent_tts_phrases.append(text)
     self._spoken_reply_corpus = f"{self._spoken_reply_corpus} {text}".strip()
+    self.bus.emit("tts_phrase", text=text)
     song = self._song_being_sung
     if song is not None and text.startswith(CLIP_MARK) and self._dances_to(song):
       self._dancer.start(bpm=song.bpm, duration_s=song.seconds, delay_s=self._dance_start_delay_s)
@@ -3015,6 +3044,7 @@ class Orchestrator:
     assert self._capture is not None
     self._set_state(PipelineState.LISTENING)
     logger.info("Puppet listening (streaming mode)")
+    self._eyes.ready()
     self._speak_ready_prompt()
     try:
       while True:
@@ -3042,6 +3072,7 @@ class Orchestrator:
       self._playback.close()
       self._playback = None
     self._mouth.close()
+    self._eyes.close()
     self._respeaker_doa.close()
     if self._play is not None:
       self._play.close()

@@ -202,6 +202,9 @@ _READY_LISTEN_PROMPTS: dict[str, str] = {
 }
 
 
+_GREETINGS = {"de": "Hallo {name}!", "fr": "Salut {name} !", "en": "Hi {name}!"}
+
+
 def language_locale(code: str) -> str:
   """``de_2`` → ``de``. Unknown values keep the first two letters."""
   raw = (code or "").strip().lower()
@@ -349,6 +352,11 @@ def apply_language_profile(config: dict[str, Any]) -> dict[str, Any]:
     config["llm"]["memory_namespace"] = str(profile["memory_namespace"])
   if "child_age" in profile:
     config.setdefault("stories", {})["age"] = int(profile["child_age"])
+  name = str(profile.get("persona_name") or "").strip()
+  if name:
+    # What the child calls the puppet: the recogniser is primed with a greeting to it.
+    greeting = _GREETINGS.get(language_locale(active), _GREETINGS["en"]).format(name=name)
+    config["stt"].setdefault("whisper", {}).setdefault("initial_prompt", greeting)
 
   config["language"]["active"] = active
   return config

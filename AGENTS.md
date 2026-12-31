@@ -109,6 +109,37 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
 - The drive repository on the robot has the velocity-mode firmware and bridge
   uncommitted.
 
+## Eye displays and personas
+
+- The eyes are two round displays on an ESP32 (the wink repository, checkout at
+  `~/Projects/01-Puppet/wink`, installed into the brain's `.venv` with
+  `pip install pyserial==3.5 && pip install -e ../wink`). `src/puppet/expression/`
+  drives them: `moods.py` reads a feeling from the words, `director.py` listens
+  on the pipeline's event bus, `displays.py` owns the serial port on its own
+  thread. Nothing there may block: handlers run on the audio thread.
+- The brain logs `Eye displays: connected on ...` when it starts listening and
+  `Eyes: <mood>` at DEBUG for every change. Without the board it runs the same
+  and connects when the board appears.
+- The Jetson kernel has no CH340 driver: `wink/tools/jetson/build-ch341.sh`,
+  then `sudo sh install-ch341.sh` once (also names the port `/dev/wink`).
+- Only one program can talk to the eyes: `python -m wink ...` while the brain
+  runs steals its answers (the brain reconnects by itself).
+- The ESP32 is only looked for on an ESP32 board's USB chip (`known_only`):
+  never let anything probe `/dev/ttyACM0`, that is the motor controller.
+- Persona prompts: `config/language/*.yaml` (Kace, in git) and the overlays in
+  `brain/*.yaml` on the robot (Elmo for Zoé, Hase for Maélie; not in git, the
+  previous ones are `*.bak-v5`). `persona_name` is what the child calls the
+  puppet: the recogniser is primed with it and "Hase, tanz!" is understood
+  like "Elmo, tanz!". Spoken stock lines must not contain a name.
+- Tune a prompt against the real model without the robot:
+  `PYTHONPATH=src python scripts/try_persona.py --profile <profile.yaml> --model <gguf>`
+  (CPU is fine: `--gpu-layers 0`). The replies should answer the child, not
+  talk about the puppet.
+- `puppet.min_first_phrase_chars` is 3 so that an opening "Hm," or "Oh!" (a
+  recording) plays while the sentence behind it is still generated.
+- While the LLM loads, llama.cpp silences stderr: log lines from other threads
+  in those seconds never reach the journal.
+
 ## Things that bite
 
 - Never change files under the robot's `.venv` or `build/` while the brain runs

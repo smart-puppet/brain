@@ -18,7 +18,9 @@ puppet:
   # --- LLM → TTS phrasing ---
   phrase_delimiters: ".?!,;:\n"
   min_phrase_chars: 8
-  min_first_phrase_chars: 4
+  # 3: an opening "Hm," or "Oh!" goes to the voice at once (it is a recording,
+  # so it plays while the sentence behind it is still being written).
+  min_first_phrase_chars: 3
   first_phrase_max_wait_ms: 0
 
   # --- Echo / bleed guard (regular-mic; ReSpeaker trust_aec forces these to 0) ---
@@ -88,3 +90,16 @@ dance:
   start_delay_ms: 400      # the sound leaves the speaker this long after it is queued
   seconds_without_song: 8
 
+
+# Eye displays: an ESP32 with two round screens on USB (the wink project,
+# `pip install <wink checkout>`). They show the loading while the brain starts,
+# then a feeling read from what is said (src/puppet/expression). The brain runs
+# the same without them and picks them up when they are plugged in.
+wink:
+  enabled: true
+  port: auto               # auto: the USB serial chip of an ESP32 board; or a path such as /dev/wink
+  watchdog_s: 15           # the eyes show "no link" when the brain is silent this long (0 = never)
+  drowsy_after_s: 180      # nobody talks to the puppet: sleepy eyes after this long ...
+  asleep_after_s: 600      # ... and asleep after this long (0 = stay awake)
+  # style: puppet          # toon | neon | puppet; unset = what is saved on the ESP32
+  # colors: {iris: 2a9fd6} # iris, lid, sclera, bg; a language profile can set its own under `eyes:`
