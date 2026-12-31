@@ -144,6 +144,19 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
 - While the LLM loads, llama.cpp silences stderr: log lines from other threads
   in those seconds never reach the journal.
 
+## Slow replies: look at the end of the turn first
+
+- The latency line in the log starts at the end of the child's speech as the
+  detector sees it. When replies feel slow, compare `VAD speech start` / `end`
+  and the seconds in `WhisperStt transcribed <n>s audio` with what was said: a
+  television kept utterances open for 10 to 16 s while LLM and voice took 0.5 s.
+- `vad.near_talker` ends a turn when only background speech is left and keeps
+  it from reopening the turn (`Only background speech left` in the log). It
+  works while the talker is several times louder at the mic than the
+  background; a child far from the robot with a loud television is as before.
+- `Speech resumed before the reply started` holds a reply for up to
+  `puppet.continuation_max_wait_ms` (6 s).
+
 ## Things that bite
 
 - Never change files under the robot's `.venv` or `build/` while the brain runs

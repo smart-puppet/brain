@@ -33,6 +33,20 @@ vad:
     # opens an utterance anyway (some child voices never reach `threshold`).
     # Whisper then decides whether it was speech.
     open_prob: 0.07
+  # A television across the room: at this sensitivity the detector hears its
+  # speech as speech, so an utterance stayed open until the programme paused (10
+  # to 16 s on the robot) and the reply was put on hold again as "the child is
+  # still talking". The child next to the robot is 20 to 50 times louder at the
+  # mic. With this, an utterance ends when the mic has been below far_ratio of
+  # its talker's level for far_ms, and for a while afterwards only sound near
+  # that level opens a new one (the memory halves every halflife_s). It does
+  # nothing while nobody is clearly louder than the background.
+  near_talker:
+    enabled: true
+    far_ratio: 0.15
+    far_ms: 700
+    halflife_s: 6.0
+    shout_halflife_s: 2.0        # within an utterance the level follows the voice down this fast
   # Safety net: if the detector stays open while the raw mic is this quiet for
   # this long (steady noise holding it open), the utterance is closed anyway.
   stuck_quiet_rms: 0.003

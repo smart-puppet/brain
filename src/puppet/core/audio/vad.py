@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -292,6 +293,88 @@ class _EnergyAssist:
       run[:] = [0, 0.0, 0.0]
 
 
+class _NearTalker:
+  """Tells the talker next to the robot from speech in the background (a television).
+
+  The detector is made very sensitive so that it hears a quiet child, and it
+  hears a television across the room as speech too: the utterance then stays
+  open until the programme pauses, and nothing is answered meanwhile. But the
+  child next to the robot is far louder at the microphone than the television
+  (measured: 20 to 50 times). So:
+
+  - an utterance ends when the mic has been far below the level of its loudest
+    talker for ``far_ms``, whatever the speech model still hears;
+  - for a while afterwards only sound that comes near that level opens a new
+    one. The memory of the level fades (``halflife_s``), so that somebody
+    quieter is heard again when the conversation is over.
+
+  With nobody louder around, everything is as without it.
+  """
+
+  def __init__(
+    self,
+    window_s: float,
+    *,
+    far_ratio: float = 0.15,
+    far_ms: float = 700.0,
+    halflife_s: float = 6.0,
+    shout_halflife_s: float = 2.0,
+  ) -> None:
+    self._ratio = float(far_ratio)
+    self._far_windows = max(1, int(round(far_ms / 1000.0 / window_s)))
+    self._fade = 0.5 ** (window_s / max(1e-3, float(halflife_s)))
+    # Within an utterance the talker's level follows the voice down again: a
+    # shouted "HALLO!" must not make the normal words after it look far away.
+    self._shout_fade = 0.5 ** (window_s / max(1e-3, float(shout_halflife_s)))
+    self._smooth: deque[float] = deque(maxlen=3)  # about 100 ms: a click is not a talker
+    self._recent: deque[float] = deque(maxlen=max(3, int(round(0.5 / window_s))))
+    self._ref = 0.0  # level of the last talker, fading; survives reset()
+    self.closed_far = False  # the last utterance ended because only the background was left
+    self.reset()
+
+  def reset(self) -> None:
+    self.open = False
+    self._peak = 0.0  # the talker's level, following the voice down within the utterance
+    self._quiet = 0
+
+  @property
+  def gate(self) -> float:
+    """Level a sound must reach to open an utterance (0: anything the detector takes for speech)."""
+    return self._ratio * self._ref
+
+  def step(self, raw_window: np.ndarray, speech: bool, track: bool) -> bool:
+    """Advance one window. ``speech``: what the detector says. ``track``: the robot itself is silent."""
+    self._smooth.append(float(np.sqrt(np.mean(np.square(raw_window, dtype=np.float64)))))
+    level = sum(self._smooth) / len(self._smooth)
+    self._recent.append(level)
+    if not self.open:
+      if track:
+        self._ref *= self._fade
+      if speech and max(self._recent) >= self.gate:
+        self.open = True
+        self.closed_far = False
+        self._peak = max(self._recent)
+        self._quiet = 0
+      return self.open
+    if not speech:
+      self._close()
+      return False
+    if track:
+      self._peak = max(level, self._peak * self._shout_fade)
+      self._quiet = self._quiet + 1 if level < self._ratio * self._peak else 0
+      if self._quiet >= self._far_windows:
+        self._close()
+        self.closed_far = True
+    return self.open
+
+  def _close(self) -> None:
+    self.open = False
+    # The level the talker ended on, not the loudest moment: after a shouted
+    # greeting the same child, speaking normally, must still get through.
+    self._ref = max(self._ref, self._peak)
+    self._quiet = 0
+
+
 class SileroVad(VoiceActivityDetector):
   """Streaming Silero VAD via onnxruntime (512-sample windows at 16 kHz)."""
 
@@ -307,6 +390,7 @@ class SileroVad(VoiceActivityDetector):
     input_gain: float = 1.0,
     end_threshold: float | None = None,
     energy_assist: dict[str, Any] | None = None,
+    near_talker: dict[str, Any] | None = None,
   ) -> None:
     # Silero scores quiet and high-pitched (children's) speech low. Gain is
     # applied to the detector's copy of the audio only; STT gets the raw signal.
@@ -336,6 +420,10 @@ class SileroVad(VoiceActivityDetector):
       )
     # Switched off by the pipeline while the robot's own voice is in the room.
     self.energy_assist = True
+    near_cfg = dict(near_talker or {})
+    self._near: _NearTalker | None = None
+    if near_cfg.pop("enabled", False):
+      self._near = _NearTalker(self._window / sample_rate, **near_cfg)
 
   def feed(self, samples: np.ndarray) -> list[VadEvent]:
     if samples.size == 0:
@@ -348,17 +436,24 @@ class SileroVad(VoiceActivityDetector):
         self._pending = self._pending[self._window :]
         window = raw if self.input_gain == 1.0 else np.clip(raw * self.input_gain, -1.0, 1.0)
         event = self._iterator.process(window)
-        if self._assist is None:
+        if self._assist is None and self._near is None:
           if event:
             events.append(event)
           continue
-        was_open = self._assist.open
-        now_open = self._assist.step(
-          raw, self._iterator.triggered, self.energy_assist, self.last_prob
-        )
+        was_open = self.is_speech
+        speech = self._iterator.triggered
+        if self._assist is not None:
+          speech = self._assist.step(raw, speech, self.energy_assist, self.last_prob)
+        now_open = speech
+        if self._near is not None:
+          now_open = self._near.step(raw, speech, self.energy_assist)
+          if was_open and not now_open and self._near.closed_far:
+            logger.info(
+              "Only background speech left (mic far below the talker for a while) — the turn is over"
+            )
         if now_open != was_open:
           events.append(VadEvent(kind="start" if now_open else "end"))
-        if self._assist.unheard is not None:
+        if self._assist is not None and self._assist.unheard is not None:
           seconds, peak, prob = self._assist.unheard
           self._assist.unheard = None
           # Speech the model did not recognise shows up here: tune vad.threshold with these.
@@ -380,6 +475,8 @@ class SileroVad(VoiceActivityDetector):
 
   @property
   def is_speech(self) -> bool:
+    if self._near is not None:
+      return self._near.open
     return self._assist.open if self._assist is not None else self._iterator.triggered
 
   @property
@@ -392,6 +489,8 @@ class SileroVad(VoiceActivityDetector):
       self._iterator.reset_states()
       if self._assist is not None:
         self._assist.reset()
+      if self._near is not None:
+        self._near.reset()
 
 
 def create_vad(config: dict[str, Any]) -> VoiceActivityDetector:
@@ -417,4 +516,5 @@ def create_vad(config: dict[str, Any]) -> VoiceActivityDetector:
       float(vad_cfg["end_threshold"]) if vad_cfg.get("end_threshold") is not None else None
     ),
     energy_assist=vad_cfg.get("energy_assist"),
+    near_talker=vad_cfg.get("near_talker"),
   )
