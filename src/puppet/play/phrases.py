@@ -53,6 +53,21 @@ _PHRASES: dict[str, dict[str, str]] = {
     "fr": "D'accord, j'avance un peu.",
     "de": "Okay, ich fahre ein Stueck vor.",
   },
+  "voice_learn": {
+    "en": "I am learning your voice now. Tell me: what did you do today?",
+    "fr": "J'apprends ta voix maintenant. Raconte : qu'est-ce que tu as fait aujourd'hui ?",
+    "de": "Ich lerne jetzt deine Stimme. Erzähl mal: was hast du heute gemacht?",
+  },
+  "voice_learned": {
+    "en": "Now I know your voice!",
+    "fr": "Maintenant je connais ta voix !",
+    "de": "Jetzt kenne ich deine Stimme!",
+  },
+  "voice_failed": {
+    "en": "I did not hear you well enough. Let us try again later.",
+    "fr": "Je ne t'ai pas assez bien entendu. On réessaie plus tard.",
+    "de": "Ich habe dich nicht gut genug gehört. Wir versuchen es später noch einmal.",
+  },
   "ack": {
     "en": "Okay!",
     "fr": "D'accord !",

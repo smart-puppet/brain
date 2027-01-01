@@ -27,6 +27,9 @@ from puppet.core.config import get_ready_listen_prompt, language_locale
 from puppet.core.events import EventBus
 from puppet.core.types import Conversation, PipelineState, TranscriptSegment
 from puppet.expression import ExpressionDirector, EyeDisplays, create_eye_displays
+from puppet.hearing.addressed import Heard, meant_for_me
+from puppet.hearing.settings import normalize_switches, read_switches
+from puppet.hearing.voices import create_known_voices
 from puppet.llm.base import LlmBackend
 from puppet.llm import create_llm
 from puppet.orchestrator.face import (
@@ -45,6 +48,7 @@ from puppet.play.dance import (
   says_it_dances,
   wants_dance,
 )
+from puppet.play.actions import user_asked_to_stop
 from puppet.play.intents import blocked_line, motion_intent, seek_start_line, wants_more
 from puppet.play.phrases import play_phrase
 from puppet.songs import CLIP_MARK, create_song_library
@@ -129,6 +133,35 @@ class Orchestrator:
     self.stt = stt or create_stt(config)
     self._vad = vad or create_vad(config)
     self._eyes.loading(0.9, "sound")
+
+    # Whom to answer: switches from the HMI (television guard, "meant for me", known voices).
+    self._hearing_cfg = config.get("hearing", {}) or {}
+    self._voices = create_known_voices(config)
+    self._voices.on_learned = self._on_voice_learned
+    if hasattr(self.stt, "on_audio"):
+      self.stt.on_audio = self._voices.hear
+    self._utterance_started_at = 0.0
+    self._hearing: dict[str, bool] = {}
+    self._hearing_link = None
+    hearing_defaults = {k: v for k, v in self._hearing_cfg.items() if isinstance(v, bool)}
+    hearing_defaults.setdefault("tv_guard", bool(getattr(self._vad, "near_talker", False)))
+    self._apply_hearing(
+      read_switches(os.environ.get("PUPPET_CONFIG") or os.environ.get("PUPPET_CONFIG_DIR") or "config", hearing_defaults)
+    )
+    hearing_mqtt = config.get("mqtt", {}) or {}
+    if hearing_mqtt and bool(self._hearing_cfg.get("live", True)):
+      try:
+        from puppet.mqtt.hearing import HearingLink
+
+        self._hearing_link = HearingLink(
+          broker=str(hearing_mqtt.get("broker", "127.0.0.1")),
+          port=int(hearing_mqtt.get("port", 1883)),
+          on_settings=lambda payload: self._apply_hearing(normalize_switches(payload, self._hearing)),
+          on_voice=self._on_voice_command,
+        )
+        self._hearing_link.start()
+      except Exception as exc:  # noqa: BLE001
+        logger.warning("Listening switches are not live: %s", exc)
 
     self._memory_store = None
     self._memory_idle_s = float(llm_cfg.get("memory_idle_s", 30.0))
@@ -735,7 +768,109 @@ class Orchestrator:
 
   def _stt_finalize(self) -> TranscriptSegment | None:
     with self._stt_lock:
-      return self.stt.finalize()
+      segment = self.stt.finalize()
+    return self._only_if_meant_for_me(segment)
+
+  def _apply_hearing(self, switches: dict[str, bool]) -> None:
+    """The listening switches of the HMI (at start from the file, then live)."""
+    changed = {k: v for k, v in switches.items() if self._hearing.get(k) != v}
+    self._hearing = dict(switches)
+    if hasattr(self._vad, "near_talker"):
+      self._vad.near_talker = switches["tv_guard"]
+    self._voices.set_enabled(switches["known_voices"] and self._voices.available)
+    if switches["known_voices"] and not self._voices.available:
+      logger.warning("Known voices switched on, but the voice model is missing (see docs/deployment.md)")
+    if changed:
+      logger.info("Listening: %s", ", ".join(f"{k} {'on' if v else 'off'}" for k, v in switches.items()))
+
+  def _on_voice_command(self, payload: dict[str, Any]) -> None:
+    """"Learn this voice" / "forget this voice" from the HMI."""
+    command = str(payload.get("cmd", "")).lower()
+    key = str(payload.get("key", "")).strip()
+    if not key:
+      return
+    if command == "forget":
+      self._voices.forget(key)
+    elif command == "learn":
+      if not self._voices.available:
+        logger.warning("Cannot learn a voice: the voice model is missing")
+        return
+      self._eyes.icon("mic", 2.0)
+      self._announce_play_event("voice_learn")  # asks the child to talk
+      self._voices.learn(key, str(payload.get("name") or key))
+
+  def _on_voice_learned(self, name: str, clips: int) -> None:
+    self._eyes.icon("check" if clips else "question", 2.0)
+
+    def _say() -> None:
+      deadline = time.monotonic() + 20.0
+      while (self._reply_in_progress or self._worker.active) and time.monotonic() < deadline:
+        time.sleep(0.1)  # let the answer to the child's last sentence finish
+      self._announce_play_event("voice_learned" if clips else "voice_failed")
+
+    threading.Thread(target=_say, name="voice-learned", daemon=True).start()
+
+  def _heard(self, text: str, voice: bool | None) -> Heard:
+    language = str((self.config.get("stt") or {}).get("language", "de"))
+    asked_for = self._as_elmo(text)
+    request = (
+      user_asked_to_stop(text)
+      or motion_intent(asked_for, language) is not None
+      or wants_dance(asked_for, language)
+      or (self._songs is not None and self._songs.wants_song(asked_for))
+      or (self._stories is not None and self._stories.wants_story(asked_for))
+    )
+    playing = self._play is not None and self._play.mode != "idle"
+    ended = self._tts_playback_ended_at
+    since = None if ended == float("-inf") else max(0.0, self._utterance_started_at - ended)
+    logprob = getattr(self.stt, "last_avg_logprob", None)
+    sure = (
+      logprob is None or logprob >= float(self._hearing_cfg.get("sure_logprob", -0.8))
+    ) and not getattr(self.stt, "last_alternative", "")
+    return Heard(
+      text=text,
+      language=language,
+      names=(self._persona_name,) if self._persona_name else (),
+      since_reply_s=0.0 if playing or self._voices.learning else since,
+      asked=self._spoken_reply_corpus.rstrip(" \"'»“”)").endswith("?"),
+      continuing=bool(self.conversation.draft_user.strip()),
+      request=bool(request),
+      voice=voice,
+      person_ahead=(self._face_person_bearing() is not None) if self._face_front_was_seen() else None,
+      sure=sure,
+      rms=getattr(self.stt, "last_rms", None),
+    )
+
+  def _only_if_meant_for_me(self, segment: TranscriptSegment | None) -> TranscriptSegment | None:
+    """Drop what was not said to the puppet: a television, adults talking to each other."""
+    verdict = self._voices.verdict()  # always collected: the next utterance must not get this one's
+    if segment is None or not segment.text.strip():
+      return segment
+    checking = self._hearing.get("addressed") or self._voices.enabled
+    if not checking or self.state != PipelineState.LISTENING or self._respeaker_interrupt_active:
+      self._voices.answered(getattr(self.stt, "last_rms", None))
+      return segment
+    heard = self._heard(segment.text, verdict.known)
+    if self._hearing.get("addressed"):
+      yes, why = meant_for_me(
+        heard,
+        engaged_s=float(self._hearing_cfg.get("engaged_s", 10.0)),
+        engaged_asked_s=float(self._hearing_cfg.get("engaged_asked_s", 20.0)),
+        quiet_rms=float(self._hearing_cfg.get("quiet_rms", 0.012)),
+        loud_rms=float(self._hearing_cfg.get("loud_rms", 0.03)),
+      )
+    else:
+      # Only the voices are checked: a clearly strange voice is not answered, unless it calls the puppet.
+      stranger = verdict.known is False and not (heard.request or heard.continuing)
+      stranger = stranger and not any(n.lower() in segment.text.lower() for n in heard.names)
+      yes, why = (not stranger), ("a stranger's voice" if stranger else "voice")
+    if not yes:
+      logger.info("Not answered (%s): %r", why, segment.text)
+      self.bus.emit("not_for_me", text=segment.text, why=why)
+      return None
+    logger.debug("Meant for me (%s)%s", why, f", voice {verdict.who} {verdict.score:.2f}" if verdict.who else "")
+    self._voices.answered(heard.rms)
+    return segment
 
   def _stt_reset(self) -> None:
     with self._stt_lock:
@@ -1335,6 +1470,7 @@ class Orchestrator:
             self._latency.reset()
             self._trace.reset()
             self._begin_clean_stt_utterance()
+            self._utterance_started_at = now
             self._request_face_glimpse()
         if self.state != PipelineState.LISTENING and (
           self._respeaker_interrupt_active or self.state == PipelineState.THINKING
@@ -1973,7 +2109,7 @@ class Orchestrator:
         logger.info("Dance stopped from the HMI")
         self._dancer.stop()
       return
-    if reason not in ("found", "giveup", "seek", "nofollow", "stuck"):
+    if reason not in ("found", "giveup", "seek", "nofollow", "stuck", "voice_learn", "voice_learned", "voice_failed"):
       return
     from puppet.play.phrases import play_phrase
 
@@ -3092,3 +3228,7 @@ class Orchestrator:
     if self._log_pub is not None:
       self._log_pub.stop()
       self._log_pub = None
+    if self._hearing_link is not None:
+      self._hearing_link.stop()
+      self._hearing_link = None
+    self._voices.close()

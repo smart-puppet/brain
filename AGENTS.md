@@ -6,7 +6,8 @@ The robot (`ssh puppet`, checkout at `~/Projects/01-Puppet/brain`) has the full
 environment: `cd ~/Projects/01-Puppet/brain && .venv/bin/pytest tests/unit -q`.
 
 The repository's local `.venv` has no pytest, pyaudio or paho-mqtt. For a local
-run, create a throwaway environment and point `PYTHONPATH` at `src`:
+run, create an environment (`/tmp` is emptied at every reboot of the PC; the
+one used last is `~/.cache/elmo/venv`) and point `PYTHONPATH` at `src`:
 
 ```bash
 uv venv --python 3.11 /tmp/elmo-test
@@ -94,22 +95,28 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   (systemd brings it back; there is no sudo). Never `pkill -f` a pattern that
   the command line itself contains: it kills the shell that runs it.
 
-## Open on the robot (31.12.2026: the wheels have not turned since 30.12.)
+## Open on the robot (1.1.2027: written without the robot, not deployed)
 
+- The listening work of 1.1. (known voices, "meant for me", HMI switches) has
+  only run on the PC. To deploy: copy `models/voice/*.onnx` to the robot's
+  brain, bring brain and eyes to `main`, restart both services (eyes:
+  `kill -9 $(pgrep -f "^/usr/bin/python3 app.py")`), then check: the voice
+  model's time per turn on the Nano (`Voice: ... ms` at DEBUG; it must stay
+  well under Whisper's 250 to 550 ms, or raise nothing and it simply comes too
+  late), the three switches in the HMI, "Learn voice…" with a child.
+- The thresholds of `hearing` come from public recordings and simulated rooms,
+  and from one logged evening; none was tuned in the living room.
 - Free roaming works with camera and distance sensor (4.3 m in 90 s in a
   cluttered room) but rolls slowly, 0.06 m/s in the middle. Two changes were
   planned and not tried: weigh open room more in the heading cost of `_steer`
   when exploring (the `10.0 * clear` term, try 25), and reach full speed with
   less room ahead (`play.nav.slow_m` 0.9, try 0.65).
 - The last navigator fix (no turn-rate smoothing coming out of a turn on the
-  spot) is on the robot now but has never driven. Calibrate once before
-  driving (`eyes/calibration.json` stays on the robot).
+  spot) is on the robot but has never driven. Calibrate once before driving
+  (`eyes/calibration.json` stays on the robot).
 - Not driven for real since the sensor: follow, hide and seek, going toward a
   voice. Step-down detection has never met a real step.
-- The eye displays have only been checked from the log (moods at the right
-  moments), not by looking at them during a conversation. The Hase profile
-  (de_2, fr_2) has not been spoken with on the robot.
-- Stories, songs and the voice are still Elmo's in every profile.
+- The Hase profile's stories, songs and voice are still Elmo's.
 - wink has no GitHub repository yet: `git push -u origin main` in
   `~/Projects/01-Puppet/wink` once `smart-puppet/wink` exists.
 
@@ -156,6 +163,28 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   background; a child far from the robot with a loud television is as before.
 - `Speech resumed before the reply started` holds a reply for up to
   `puppet.continuation_max_wait_ms` (6 s).
+
+## Whom the puppet answers
+
+- `src/puppet/hearing/`: `addressed.py` decides from the transcript and what
+  is known at that moment (name, request, conversation going on, person in
+  front, known voice) whether a turn is answered; `voices.py` scores the voice
+  on its own thread while Whisper transcribes (`voiceprint.py`: Kaldi fbank in
+  numpy + a 28 MB ONNX speaker model); `settings.py` holds the three HMI
+  switches. The hook is `Orchestrator._stt_finalize`; refused turns are logged
+  as `Not answered (<why>): <text>`.
+- Nothing there may add latency: the decision uses only what is already
+  known, and the voice model is waited for 60 ms at most.
+- The LLM cannot do this job: told to answer `<<ignore>>` to what is not meant
+  for it, it ignored 2 of 28 television sentences (and no child sentence).
+- Tests without the robot, on public recordings (142 children aged 5 to 9,
+  adults as the television), in `elmo-audio/voices/` (not in git; `prepare.py`
+  lists the sources): `eval_voices.py` compares speaker models,
+  `scene_test.py` runs detector, television guard and voice model over a
+  made-up evening. A known child's turn is called known 95 to 98 % of the
+  time, a television voice under 1 %, a visiting child 40 to 50 %: it keeps
+  the television out, not other children.
+- A local test venv that survives reboots: `~/.cache/elmo/venv` (see Tests).
 
 ## Things that bite
 

@@ -162,6 +162,9 @@ class WhisperStt(SttBackend):
     # Whisper's own transcript of the last utterance when the second model's was used.
     self.last_alternative = ""
     self.last_avg_logprob: float | None = None
+    self.last_rms: float | None = None
+    # Called with each utterance (16 kHz mono) when its transcription starts; must return at once.
+    self.on_audio: Any = None
     self._second_opinion = second_opinion
     self._min_avg_logprob = None if min_avg_logprob is None else float(min_avg_logprob)
     # Diagnostics: keep what was heard (audio + what Whisper made of it).
@@ -264,6 +267,12 @@ class WhisperStt(SttBackend):
       self._load()
     assert self._ctx is not None
 
+    self.last_rms = float(energy)
+    if self.on_audio is not None:
+      try:
+        self.on_audio(audio)
+      except Exception:  # noqa: BLE001 - a listener must not cost the transcript
+        logger.exception("on_audio failed")
     started = time.monotonic()
     pending = self._start_second_opinion(audio)
     result = self._run_whisper(np.ascontiguousarray(audio, dtype=np.float32))

@@ -421,9 +421,11 @@ class SileroVad(VoiceActivityDetector):
     # Switched off by the pipeline while the robot's own voice is in the room.
     self.energy_assist = True
     near_cfg = dict(near_talker or {})
-    self._near: _NearTalker | None = None
-    if near_cfg.pop("enabled", False):
-      self._near = _NearTalker(self._window / sample_rate, **near_cfg)
+    near_on = bool(near_cfg.pop("enabled", False))
+    # Always built, so that the HMI can switch it on and off while running.
+    self._near_guard = _NearTalker(self._window / sample_rate, **near_cfg)
+    self._near: _NearTalker | None = self._near_guard if near_on else None
+    self._told_open = False  # the last start / end handed out
 
   def feed(self, samples: np.ndarray) -> list[VadEvent]:
     if samples.size == 0:
@@ -435,12 +437,8 @@ class SileroVad(VoiceActivityDetector):
         raw = self._pending[: self._window]
         self._pending = self._pending[self._window :]
         window = raw if self.input_gain == 1.0 else np.clip(raw * self.input_gain, -1.0, 1.0)
-        event = self._iterator.process(window)
-        if self._assist is None and self._near is None:
-          if event:
-            events.append(event)
-          continue
-        was_open = self.is_speech
+        self._iterator.process(window)
+        was_open = self._told_open
         speech = self._iterator.triggered
         if self._assist is not None:
           speech = self._assist.step(raw, speech, self.energy_assist, self.last_prob)
@@ -453,6 +451,7 @@ class SileroVad(VoiceActivityDetector):
             )
         if now_open != was_open:
           events.append(VadEvent(kind="start" if now_open else "end"))
+        self._told_open = now_open
         if self._assist is not None and self._assist.unheard is not None:
           seconds, peak, prob = self._assist.unheard
           self._assist.unheard = None
@@ -474,6 +473,19 @@ class SileroVad(VoiceActivityDetector):
     self._iterator._threshold = float(value)
 
   @property
+  def near_talker(self) -> bool:
+    return self._near is not None
+
+  @near_talker.setter
+  def near_talker(self, on: bool) -> None:
+    with self._lock:
+      if bool(on) == (self._near is not None):
+        return
+      self._near_guard.reset()
+      self._near_guard.open = self._told_open  # go on from what the pipeline was last told
+      self._near = self._near_guard if on else None
+
+  @property
   def is_speech(self) -> bool:
     if self._near is not None:
       return self._near.open
@@ -489,8 +501,8 @@ class SileroVad(VoiceActivityDetector):
       self._iterator.reset_states()
       if self._assist is not None:
         self._assist.reset()
-      if self._near is not None:
-        self._near.reset()
+      self._near_guard.reset()
+      self._told_open = False
 
 
 def create_vad(config: dict[str, Any]) -> VoiceActivityDetector:

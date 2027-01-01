@@ -24,6 +24,8 @@ config/language.active
 config/language.active.tmp
 config/play.speeds
 config/play.speeds.tmp
+config/hearing.settings
+config/hearing.settings.tmp
 # Local language overlays & private kid memory next to config (../brain); never committed
 /brain/
 elmo-audio/

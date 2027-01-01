@@ -103,3 +103,30 @@ wink:
   asleep_after_s: 600      # ... and asleep after this long (0 = stay awake)
   # style: puppet          # toon | neon | puppet; unset = what is saved on the ESP32
   # colors: {iris: 2a9fd6} # iris, lid, sclera, bg; a language profile can set its own under `eyes:`
+
+# Whom to answer. With a television on, or adults talking in the room, the
+# recogniser delivers clear sentences that nobody said to the puppet. The three
+# switches are in the HMI (saved in config/hearing.settings, which wins over
+# the values here, and applied live):
+#   tv_guard       end a turn when only background speech is left (vad.near_talker)
+#   addressed      answer only what seems meant for the puppet (src/puppet/hearing/addressed.py)
+#   known_voices   take the enrolled voices for the children, clearly strange ones for the television
+hearing:
+  addressed: true
+  known_voices: false
+  # In a conversation nearly everything is an answer; this long after its own
+  # words the puppet counts as in one (longer when it asked something).
+  engaged_s: 10
+  engaged_asked_s: 20
+  quiet_rms: 0.012         # an utterance this quiet is the room, not somebody next to the puppet
+  loud_rms: 0.03           # ... and this loud is next to it
+  sure_logprob: -0.8       # the recogniser counts as sure of its words above this
+  voices:
+    # A small speaker model (28 MB, one CPU core, beside the recogniser). See
+    # docs/deployment.md for the download and elmo-audio/voices for the test.
+    model_path: models/voice/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+    store: brain/voices.json   # the enrolled voices (not in git)
+    known: 0.30              # similarity from which a voice is one of the enrolled
+    stranger: 0.15           # ... and below which it is clearly none of them
+    wait_ms: 60              # a turn waits at most this long for the voice model
+    learn_clips: 8           # utterances "learn this voice" collects

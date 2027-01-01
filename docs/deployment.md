@@ -239,6 +239,15 @@ Default targets:
 - `models/tts/en_US-ryan-medium.onnx` (+ `.json`) — English
 - `models/tts/fr_FR-siwis-medium.onnx` (+ `.json`) — French
 - `models/tts/de_DE-thorsten-medium.onnx` (+ `.json`) — German
+- `models/voice/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx` — optional, 28 MB: the speaker model
+  behind the HMI's **Known voices** switch (3D-Speaker CAM++, Apache-2.0, from the sherpa-onnx "speaker
+  recognition models" release; the misspelt release tag `speaker-recongition-models` is upstream's). Without
+  the file the switch does nothing and the brain says so in its log. To fetch only this one:
+
+  ```bash
+  mkdir -p models/voice && curl -fL -o models/voice/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx \
+    https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
+  ```
 
 ### Language
 

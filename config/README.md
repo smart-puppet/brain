@@ -62,6 +62,28 @@ ring while it starts, then a feeling read from what is said; see
 A language profile can carry `persona_name` (what the child calls the puppet)
 and its own look under `eyes:` (`style`, `colors`).
 
+## Whom to answer (`puppet.yaml` → `hearing`, `vad.yaml` → `near_talker`)
+
+With a television on, or adults talking in the room, the recogniser delivers
+clear sentences that nobody said to the puppet. Three switches decide what is
+answered. They are in the Eye HMI ("Listening"), are saved in
+`config/hearing.settings` (which wins over the yaml) and apply at once.
+
+| Switch | Default | What it does |
+|--------|---------|--------------|
+| `tv_guard` | on (`vad.near_talker.enabled`) | Ends a turn when only background speech is left, instead of waiting for the television to pause |
+| `addressed` | on | Answers only what seems meant for the puppet: its name, a greeting, a request, a sentence to "du" when nobody has talked to it for a while; nearly everything while a conversation is going on |
+| `known_voices` | off | A learnt voice counts as meant for the puppet, a clearly strange one (a television) as not. Needs `models/voice/…onnx` and a learnt voice (HMI: "Learn voice…") |
+
+| Key | Default | Purpose |
+|-----|---------|---------|
+| `engaged_s` / `engaged_asked_s` | `10` / `20` | How long after its own words the puppet counts as in a conversation (longer after a question) |
+| `quiet_rms` / `loud_rms` | `0.012` / `0.03` | An utterance this quiet is the room; this loud is next to the puppet |
+| `sure_logprob` | `-0.8` | Above this the recogniser counts as sure of its words |
+| `voices.known` / `voices.stranger` | `0.30` / `0.15` | Similarity from which a voice is one of the learnt / below which it is clearly none |
+| `voices.wait_ms` | `60` | A turn waits at most this long for the voice model, then goes on without it |
+| `voices.learn_clips` | `8` | Sentences "Learn voice…" collects |
+
 ## Vision MQTT (`default.yaml` → `mqtt`)
 
 | Key | Default | Meaning |
