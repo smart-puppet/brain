@@ -1,4 +1,4 @@
-"""Whose voice is that? The children the puppet knows, against a television.
+"""Whose voice is that? The people the puppet knows, against a television.
 
 Optional, and switched from the HMI. A voice model (see voiceprint.py) runs on
 its own thread while the recogniser transcribes, so a turn does not wait for
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -40,6 +41,32 @@ class Verdict:
 
 
 UNDECIDED = Verdict(None)
+
+
+@dataclass(frozen=True)
+class Person:
+  """Whom a persona talks with: the key the voice is stored under, the name, and whether it is a child."""
+
+  key: str
+  name: str
+  child: bool
+
+
+def person_of(profile: dict[str, Any] | None) -> Person | None:
+  """The person of a language profile, or None for a persona that is for nobody in particular.
+
+  A child's profile has ``memory_namespace`` (the key, shared by the child's profiles in every language)
+  and ``child_age``; any profile may name its person in brackets at the end of its label
+  ("English · Marvin (Cedric)"). The Eye HMI derives the same key (eyes: debug_web/hearing.py).
+  """
+  profile = profile or {}
+  named = re.search(r"\(([^)]+)\)\s*$", str(profile.get("label", "")))
+  namespace = str(profile.get("memory_namespace") or "").strip()
+  name = named.group(1).strip() if named else namespace.capitalize()
+  key = namespace or re.sub(r"[^\w-]+", "_", name.lower())
+  if not key:
+    return None
+  return Person(key, name, "child_age" in profile)
 
 
 def loudest_part(samples: np.ndarray, seconds: float) -> np.ndarray:
@@ -83,13 +110,13 @@ class VoiceStore:
     tmp.write_text(json.dumps({"version": 1, "voices": self._data}), encoding="utf-8")
     tmp.replace(self._path)
 
-  def add(self, key: str, name: str, model: str, clips: list[np.ndarray]) -> int:
+  def add(self, key: str, name: str, model: str, clips: list[np.ndarray], *, child: bool = False) -> int:
     """Add clips to a voice (replacing those of another model); returns how many it has now."""
     with self._lock:
       entry = self._data.get(key) or {}
       kept = entry.get("clips", []) if entry.get("model") == model else []
       kept = (kept + [[round(float(x), 5) for x in clip] for clip in clips])[-_MAX_CLIPS:]
-      self._data[key] = {"name": name, "model": model, "clips": kept, "learned": time.time()}
+      self._data[key] = {"name": name, "model": model, "child": bool(child), "clips": kept, "learned": time.time()}
       self._save()
       return len(kept)
 
@@ -101,12 +128,19 @@ class VoiceStore:
       self._save()
       return True
 
-  def prints(self, model: str) -> dict[str, np.ndarray]:
-    """One unit vector per enrolled voice of this model."""
+  def prints(self, model: str, listener: Person | None = None) -> dict[str, np.ndarray]:
+    """One unit vector per enrolled voice of this model that counts as known for this persona.
+
+    Children are known to every child's persona; a grown-up only to their own. Otherwise two parents who
+    have both enrolled would be answered by the children's puppet when they talk to each other next to
+    it. A persona for nobody in particular (``listener`` None) knows everybody.
+    """
     out: dict[str, np.ndarray] = {}
     with self._lock:
       for key, entry in self._data.items():
         if entry.get("model") != model or not entry.get("clips"):
+          continue
+        if listener is not None and key != listener.key and not (listener.child and entry.get("child")):
           continue
         mean = np.asarray(entry["clips"], dtype=np.float32).mean(axis=0)
         norm = float(np.linalg.norm(mean))
@@ -117,7 +151,12 @@ class VoiceStore:
   def summary(self) -> dict[str, dict[str, Any]]:
     with self._lock:
       return {
-        key: {"name": entry.get("name", key), "clips": len(entry.get("clips", [])), "learned": entry.get("learned")}
+        key: {
+          "name": entry.get("name", key),
+          "child": bool(entry.get("child")),
+          "clips": len(entry.get("clips", [])),
+          "learned": entry.get("learned"),
+        }
         for key, entry in self._data.items()
       }
 
@@ -146,7 +185,9 @@ class KnownVoices:
     learn_timeout_s: float = 90.0,
     embed: Callable[[np.ndarray], np.ndarray | None] | None = None,
     model_name: str | None = None,
+    listener: Person | None = None,
   ) -> None:
+    self._listener = listener  # the person of the active persona: decides whose voices count as known
     self._model_path = Path(model_path)
     self._store = store
     self._known = float(known)
@@ -185,10 +226,12 @@ class KnownVoices:
   def enrolled(self) -> dict[str, dict[str, Any]]:
     return self._store.summary()
 
-  def learn(self, key: str, name: str) -> None:
+  def learn(self, key: str, name: str, *, child: bool = False) -> None:
     """From now on the utterances the puppet answers are taken for this voice, until there are enough."""
     with self._lock:
-      self._learning = {"key": key, "name": name, "clips": [], "until": time.monotonic() + self._learn_timeout_s}
+      self._learning = {
+        "key": key, "name": name, "child": child, "clips": [], "until": time.monotonic() + self._learn_timeout_s,
+      }
     self._pool.submit(self._load)
     logger.info("Learning the voice of %s: the next %d utterances", name, self._learn_clips)
 
@@ -251,7 +294,7 @@ class KnownVoices:
       logger.info("Voice of %s not learnt: only %d utterances", learning["name"], len(clips))
       count = 0
     else:
-      count = self._store.add(learning["key"], learning["name"], self._model_name, clips)
+      count = self._store.add(learning["key"], learning["name"], self._model_name, clips, child=learning["child"])
       self._prints = None
       logger.info("Voice of %s learnt from %d utterances (%d kept)", learning["name"], len(clips), count)
     if self.on_learned is not None:
@@ -284,9 +327,9 @@ class KnownVoices:
     if vector is None:
       return None, UNDECIDED
     if self._prints is None:
-      self._prints = self._store.prints(self._model_name)
+      self._prints = self._store.prints(self._model_name, self._listener)
     if not self._prints:
-      return vector, UNDECIDED  # nobody enrolled: everybody is a stranger, which helps nobody
+      return vector, UNDECIDED  # nobody this persona knows: everybody is a stranger, which helps nobody
     who, score = max(((key, float(np.dot(p, vector))) for key, p in self._prints.items()), key=lambda kv: kv[1])
     known = True if score >= self._known else False if score < self._stranger else None
     logger.debug("Voice: %s %.2f (%s, %.0f ms)", who, score, {True: "known", False: "stranger", None: "unsure"}[known], self.last_ms)
@@ -299,6 +342,8 @@ class KnownVoices:
 def create_known_voices(config: dict[str, Any]) -> KnownVoices:
   cfg = (config.get("hearing", {}) or {}).get("voices", {}) or {}
   store = VoiceStore(cfg.get("store", "brain/voices.json"))
+  language = config.get("language", {}) or {}
+  profile = (language.get("profiles", {}) or {}).get(str(language.get("active"))) or {}
   return KnownVoices(
     cfg.get("model_path", "models/voice/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"),
     store,
@@ -307,4 +352,5 @@ def create_known_voices(config: dict[str, Any]) -> KnownVoices:
     wait_ms=float(cfg.get("wait_ms", 60.0)),
     max_seconds=float(cfg.get("max_seconds", 3.0)),
     learn_clips=int(cfg.get("learn_clips", 8)),
+    listener=person_of(profile),
   )

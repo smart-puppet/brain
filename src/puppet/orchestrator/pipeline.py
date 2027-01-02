@@ -797,7 +797,7 @@ class Orchestrator:
         return
       self._eyes.icon("mic", 2.0)
       self._announce_play_event("voice_learn")  # asks the child to talk
-      self._voices.learn(key, str(payload.get("name") or key))
+      self._voices.learn(key, str(payload.get("name") or key), child=bool(payload.get("child", False)))
 
   def _on_voice_learned(self, name: str, clips: int) -> None:
     self._eyes.icon("check" if clips else "question", 2.0)

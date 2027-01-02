@@ -72,8 +72,8 @@ answered. They are in the Eye HMI ("Listening"), are saved in
 | Switch | Default | What it does |
 |--------|---------|--------------|
 | `tv_guard` | on (`vad.near_talker.enabled`) | Ends a turn when only background speech is left, instead of waiting for the television to pause |
-| `addressed` | on | Answers only what seems meant for the puppet: its name, a greeting, a request, a sentence to "du" when nobody has talked to it for a while; nearly everything while a conversation is going on |
-| `known_voices` | off | A learnt voice counts as meant for the puppet, a clearly strange one (a television) as not. Needs `models/voice/…onnx` and a learnt voice (HMI: "Learn voice…") |
+| `addressed` | on | Answers only what seems meant for the puppet (German, French, English). When nobody has talked to it for a while: its name, a greeting, a request it acts on, a sentence to "du" / "tu" / "you"; and, said next to it, a question, a command or a wish. Nearly everything while a conversation is going on. Nothing as quiet as the room |
+| `known_voices` | off | A learnt voice counts as meant for the puppet, a clearly strange one (a television) as not. Needs `models/voice/…onnx` and a learnt voice (HMI: "Learn voice…", for every persona that names its person). Children are known to every child's persona, a grown-up only to their own: two parents who both enrolled are not answered by the children's puppet when they talk to each other |
 
 | Key | Default | Purpose |
 |-----|---------|---------|

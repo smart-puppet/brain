@@ -90,11 +90,59 @@ def test_in_a_conversation_nearly_everything_is_an_answer() -> None:
   assert meant_for_me(heard("und dann sind wir gerutscht", since_reply_s=90.0, continuing=True))[0]
 
 
-def test_other_languages() -> None:
-  assert meant_for_me(Heard("Coucou ! Tu fais quoi ?", "fr-FR"))[0]
-  assert not meant_for_me(Heard("Et maintenant, la météo de demain.", "fr-FR"))[0]
-  assert meant_for_me(Heard("Hello! Who are you?", "en-US"))[0]
-  assert not meant_for_me(Heard("The match ended two to one.", "en-US"))[0]
+# (language, sentence, answered when nobody has talked to the puppet for a while and it is said next to it)
+IDLE = [
+  ("fr", "Coucou !", True),
+  ("fr", "Tu fais quoi ?", True),
+  ("fr", "Comment tu t'appelles ?", True),
+  ("fr", "Raconte-moi une histoire.", True),
+  ("fr", "Pourquoi le ciel est bleu ?", True),
+  ("fr", "Elle est où, maman ?", True),
+  ("fr", "Encore une histoire, s'il te plaît.", True),
+  ("fr", "Bonne nuit !", True),
+  ("fr", "J'ai dessiné un chien.", False),  # a statement out of nowhere: only a known voice or a greeting opens
+  ("fr", "Et maintenant, la météo de demain.", False),
+  ("fr", "On se retrouve après la pause, ne bougez pas.", False),
+  ("fr", "Les voyageurs peuvent parfois faire des économies considérables.", False),
+  ("en", "Hello!", True),
+  ("en", "Who are you?", True),
+  ("en", "What's your name?", True),
+  ("en", "Tell me a joke.", True),
+  ("en", "Why is the sky blue?", True),
+  ("en", "One more story, please.", True),
+  ("en", "Let's dance!", True),
+  ("en", "I love you.", True),
+  ("en", "I painted a dog.", False),
+  ("en", "The match ended two to one.", False),
+  ("en", "Thank you for watching, see you next week.", False),
+  ("en", "If you only go ashore using shipboard excursions you will not need a separate visa.", False),
+  ("en", "Do not deface the site by marking or scratching graffiti into structures.", False),
+  ("de", "Warum ist der Himmel blau?", True),
+  ("de", "Bitte noch eine Geschichte.", True),
+  ("de", "Sing ein Lied!", True),
+  ("de", "Wie alle Nationalparks erhebt der Park tägliche Eintrittsgebühren.", False),
+  ("de", "Die Polizei meldet keine besonderen Vorkommnisse.", False),
+]
+
+
+@pytest.mark.parametrize("language, text, answered", IDLE, ids=[f"{row[0]}: {row[1][:30]}" for row in IDLE])
+def test_openings_in_three_languages(language, text, answered) -> None:
+  assert meant_for_me(Heard(text, language, since_reply_s=120.0, rms=0.1))[0] == answered
+
+
+def test_a_question_or_a_command_opens_only_next_to_the_puppet() -> None:
+  # People across the room ask each other questions too: "du" / "tu" / "you" is needed from there.
+  far = dict(since_reply_s=120.0, rms=0.02)
+  assert not meant_for_me(Heard("Why is the sky blue?", "en", **far))[0]
+  assert not meant_for_me(Heard("Raconte une histoire.", "fr", **far))[0]
+  assert meant_for_me(Heard("Can you tell me a story?", "en", **far))[0]
+  assert meant_for_me(Heard("Tu peux me raconter une histoire ?", "fr", **far))[0]
+  assert not meant_for_me(Heard("Tu peux me raconter une histoire ?", "fr", since_reply_s=120.0, rms=0.005))[0]  # the television
+
+
+def test_in_a_conversation_the_language_does_not_matter() -> None:
+  assert meant_for_me(Heard("J'ai dessiné un chien.", "fr", since_reply_s=3.0, rms=0.1))[0]
+  assert meant_for_me(Heard("I painted a dog.", "en", since_reply_s=3.0, rms=0.1))[0]
 
 
 # --- the voice model's features -----------------------------------------------------
@@ -263,7 +311,8 @@ def _orch(tmp_path, monkeypatch, **hearing) -> Orchestrator:
   cfg = _base_cfg()
   cfg["stt"]["language"] = "de-DE"
   cfg["language"] = {"active": "de_2", "profiles": {"de_2": {"persona_name": "Hase"}}}
-  cfg["hearing"] = {"addressed": True, "voices": {"store": str(tmp_path / "voices.json")}, **hearing}
+  voices = {"store": str(tmp_path / "voices.json"), "model_path": str(tmp_path / "no-model.onnx")}
+  cfg["hearing"] = {"addressed": True, "voices": voices, **hearing}
   orch = Orchestrator(cfg, stt=_Stt(), llm=FakeLlm(), tts=FakeTts())
   orch._set_state(PipelineState.LISTENING)
   return orch
@@ -371,4 +420,74 @@ def test_learn_this_voice_from_the_hmi(tmp_path, monkeypatch) -> None:
   assert orch._voices.enrolled()["maelie"]["clips"] == 3
   orch._on_voice_command({"cmd": "forget", "key": "maelie"})
   assert orch._voices.enrolled() == {}
+  orch.close()
+
+
+def test_the_person_of_a_persona() -> None:
+  from puppet.hearing.voices import Person, person_of
+
+  assert person_of({"label": "Deutsch · Hase (Maélie)", "memory_namespace": "maelie", "child_age": 4}) == Person("maelie", "Maélie", True)
+  assert person_of({"label": "Français · Elmo (Zoé)", "memory_namespace": "zoe", "child_age": 7}).key == "zoe"  # one voice per child
+  assert person_of({"label": "English · Marvin (Cedric)", "memory_enabled": False}) == Person("cedric", "Cedric", False)
+  assert person_of({"label": "Deutsch · Kace"}) is None and person_of(None) is None
+
+
+def test_children_are_known_to_the_childrens_personas_a_grown_up_only_to_their_own(tmp_path) -> None:
+  from puppet.hearing.voices import Person
+
+  store = VoiceStore(tmp_path / "voices.json")
+  store.add("zoe", "Zoé", "test", [ZOE], child=True)
+  store.add("maelie", "Maélie", "test", [MAELIE], child=True)
+  store.add("cedric", "Cedric", "test", [TV])
+  store.add("tine", "Tine", "test", [_vec(1, 1, 1)])
+  assert set(store.prints("test", Person("maelie", "Maélie", True))) == {"zoe", "maelie"}  # her sister too
+  assert set(store.prints("test", Person("cedric", "Cedric", False))) == {"cedric"}  # not Tine: they talk to each other
+  assert set(store.prints("test", None)) == {"zoe", "maelie", "cedric", "tine"}  # a persona for nobody in particular
+  assert store.summary()["zoe"]["child"] is True and store.summary()["cedric"]["child"] is False
+
+  # In Hase's persona a parent's voice is no reason to answer, although it is enrolled.
+  voices = KnownVoices(tmp_path / "none.onnx", store, embed=lambda samples: TV, model_name="test", listener=Person("maelie", "Maélie", True))
+  voices.set_enabled(True)
+  voices.hear(_clip())
+  assert voices.verdict().known is False
+  voices.close()
+
+
+def test_a_grown_up_learns_a_voice_in_their_own_persona(tmp_path, monkeypatch) -> None:
+  from test_orchestrator import _with_fake_playback
+
+  monkeypatch.setenv("PUPPET_CONFIG", str(tmp_path))
+  cfg = _base_cfg()
+  cfg["stt"]["language"] = "en-US"
+  cfg["language"] = {"active": "en_1", "profiles": {"en_1": {"label": "English · Marvin (Cedric)", "persona_name": "Marvin"}}}
+  cfg["hearing"] = {
+    "addressed": True,
+    "known_voices": True,
+    "voices": {"store": str(tmp_path / "voices.json"), "model_path": str(tmp_path / "no-model.onnx")},
+  }
+  orch = _with_fake_playback(Orchestrator(cfg, stt=_Stt(), llm=FakeLlm(), tts=FakeTts()))
+  assert orch._voices.enabled is False  # switched on, but there is no model file: it does nothing
+  spoken: list[str] = []
+  orch._tts_pipeline.submit = spoken.append  # type: ignore[method-assign]
+  voice = {"now": ZOE}
+  orch._voices._embed = lambda samples: voice["now"]
+  orch._voices._model_name = "test"
+  orch._voices._learn_clips = 3
+  orch._voices.set_enabled(True)
+  orch._on_voice_command({"cmd": "learn", "key": "cedric", "name": "Cedric", "child": False})
+  orch._set_state(PipelineState.LISTENING)
+  for text in ("I have been thinking about the weather.", "It rained the whole day.", "Nothing works in this house."):
+    assert _say(orch, text) == text
+  deadline = time.monotonic() + 3.0
+  while "Now I know your voice!" not in spoken and time.monotonic() < deadline:
+    time.sleep(0.02)  # the puppet says so once it is free
+  time.sleep(0.05)
+  learnt = orch._voices.enrolled()["cedric"]
+  assert (learnt["name"], learnt["child"], learnt["clips"]) == ("Cedric", False, 3)
+  orch._set_state(PipelineState.LISTENING)
+  orch._tts_playback_ended_at = float("-inf")
+  assert _say(orch, "I have been thinking about the weather.") == "I have been thinking about the weather."  # his voice opens
+  voice["now"] = TV
+  assert _say(orch, "Who are you?") is None  # a strange voice, even with a question to "you"
+  assert _say(orch, "Marvin, who are you?") == "Marvin, who are you?"  # the name always gets through
   orch.close()

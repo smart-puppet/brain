@@ -175,6 +175,15 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   as `Not answered (<why>): <text>`.
 - Nothing there may add latency: the decision uses only what is already
   known, and the voice model is waited for 60 ms at most.
+- The word lists of `addressed.py` (German, French, English) are measured with
+  `elmo-audio/addressed/eval_addressed.py` on public text: requests to a voice
+  assistant (MASSIVE) must be taken, read news (FLEURS) refused; film dialogue
+  (OpenSubtitles) shows what the words cannot tell, because it is people
+  saying "you" to each other. Change a pattern, run it, compare the table.
+- A persona's person is the child of `memory_namespace`, or the name in
+  brackets at the end of its label ("English · Marvin (Cedric)"); the persona's
+  own name is `persona_name`, or the word before the brackets. Eye derives the
+  person the same way (eyes: `debug_web/hearing.py`): keep the two in step.
 - The LLM cannot do this job: told to answer `<<ignore>>` to what is not meant
   for it, it ignored 2 of 28 television sentences (and no child sentence).
 - Tests without the robot, on public recordings (142 children aged 5 to 9,

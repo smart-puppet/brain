@@ -353,6 +353,12 @@ def apply_language_profile(config: dict[str, Any]) -> dict[str, Any]:
   if "child_age" in profile:
     config.setdefault("stories", {})["age"] = int(profile["child_age"])
   name = str(profile.get("persona_name") or "").strip()
+  if not name:
+    # "English · Marvin (Cedric)": the persona's name is in the label.
+    label = re.match(r"^[^·]*·\s*([^()]+?)\s*(?:\([^)]*\))?\s*$", str(profile.get("label") or ""))
+    name = label.group(1).strip() if label else ""
+    if name:
+      profile["persona_name"] = name
   if name:
     # What the child calls the puppet: the recogniser is primed with a greeting to it.
     greeting = _GREETINGS.get(language_locale(active), _GREETINGS["en"]).format(name=name)
