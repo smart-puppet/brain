@@ -54,6 +54,10 @@ puppet:
     word_min_gap_ms: 0     # 0 = one open/close per word; >0 merges words closer than this
     min_close_ms: 30
     servo_move_ms: 50
+    # After a reply the jaw is sent shut and the servo's signal is switched off
+    # (it hums otherwise). The signal stays on this long first, so that the jaw
+    # gets there: switched off at once, a jaw that was still open hung open.
+    rest_hold_ms: 300
     fallback_flip_ms: 200
     debug: false
 

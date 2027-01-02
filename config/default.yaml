@@ -74,10 +74,11 @@ play:
     margin_m: 0.07            # extra room kept on each side
     sensor_forward_m: 0.10    # camera and distance sensor sit this far ahead of that point (measured)
     stop_m: 0.30              # never roll with something this near straight ahead (20 cm from the puppet's front)
-    slow_m: 0.9               # full speed only with this much room
+    slow_m: 0.65              # full speed only with this much room
     memory_s: 30              # how long an obstacle that left the picture is remembered
     tof_stop_m: 0.18          # distance sensor: never roll forward with something this near it, in the path
-    follow_stop_m: 0.9        # distance kept to the person followed
+    follow_stop_m: 0.55       # distance kept to the person followed (children stand 0.6 to 0.9 m away and call it)
+    follow_restart_m: 0.2     # it rolls again when they are this much further than that
     found_m: 2.2              # hide and seek: a person this near is found
     seek_giveup_s: 180
     escape_max: 4             # tries to get free before asking for help

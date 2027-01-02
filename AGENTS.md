@@ -97,15 +97,23 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
 ## Open on the robot (31.12.2026: the wheels have not turned since 30.12.)
 
 - Free roaming works with camera and distance sensor (4.3 m in 90 s in a
-  cluttered room) but rolls slowly, 0.06 m/s in the middle. Two changes were
-  planned and not tried: weigh open room more in the heading cost of `_steer`
-  when exploring (the `10.0 * clear` term, try 25), and reach full speed with
-  less room ahead (`play.nav.slow_m` 0.9, try 0.65).
+  cluttered room) but rolls slowly, 0.06 m/s in the middle. Both planned
+  changes are in the code since 2.1. (`explore_open_weight` 25, `slow_m`
+  0.65: 17 % more ground in the simulator) and have not driven.
+- Play fixes of 2.1., from a logged morning of the children playing (branch
+  `play-fixes`, on top of what the robot runs): follow keeps 0.55 m instead of
+  0.9, hide and seek counts to twenty and looks round before it finds whoever
+  still stands there, no `BodyStatus` line for the LLM, the jaw's servo keeps
+  its signal 0.3 s after it is sent shut. None of it has run on the robot.
+  Still open from that log: in follow the puppet stands for a third of the
+  time because somebody is talking (`_nav_hold` "listen").
 - The last navigator fix (no turn-rate smoothing coming out of a turn on the
   spot) is on the robot now but has never driven. Calibrate once before
   driving (`eyes/calibration.json` stays on the robot).
-- Not driven for real since the sensor: follow, hide and seek, going toward a
-  voice. Step-down detection has never met a real step.
+- Step-down detection has never met a real step.
+- How a game went is in the journal: `Play <mode> → <reason> ... person=`
+  every 2 s and at every change of reason. Sum the time per reason before
+  changing anything ("close" and "listen" were 73 % of a game of following).
 - The eye displays have only been checked from the log (moods at the right
   moments), not by looking at them during a conversation. The Hase profile
   (de_2, fr_2) has not been spoken with on the robot.

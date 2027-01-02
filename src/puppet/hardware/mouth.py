@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
@@ -106,7 +107,14 @@ class PhonemeMouth:
     sample_rate: int = 22050,
     bus: object | None = None,
     debug: MouthDebug | None = None,
+    rest_hold_ms: int = 300,
   ) -> None:
+    # How long the servo keeps its signal after it was sent to a resting pose.
+    # Without it the PWM was switched off in the same millisecond: a jaw that
+    # was open at that moment (a reply cut short, a last word still to close)
+    # never moved, and hung open without power until the next reply.
+    self._rest_hold_s = max(0.0, rest_hold_ms / 1000.0)
+    self._sleep_ticket = 0
     self._debug = debug or MouthDebug(enabled=False, sample_rate=sample_rate)
     self._sample_rate = max(1, int(sample_rate))
     self._pca = pca
@@ -308,22 +316,38 @@ class PhonemeMouth:
     self._clear_sync_state()
     self._is_open = False
 
+  def _rest_at(self, angle: float) -> None:
+    """Send the jaw to a pose, give it time to get there, then let the servo go quiet.
+
+    Returns at once: the PWM is switched off by a timer, unless the jaw is
+    needed again before that.
+    """
+    with self._lock:
+      self._sleep_ticket += 1
+      ticket = self._sleep_ticket
+      self._set_outputs_enabled(True)
+      self._pca.set_servo_angle(self._channel, angle)
+      if self._rest_hold_s <= 0.0:
+        self._set_outputs_enabled(False)
+        return
+    timer = threading.Timer(self._rest_hold_s, self._sleep_if_still_resting, args=(ticket,))
+    timer.daemon = True
+    timer.start()
+
+  def _sleep_if_still_resting(self, ticket: int) -> None:
+    with self._lock:
+      if ticket == self._sleep_ticket and not getattr(self, "_shutdown", False):
+        self._set_outputs_enabled(False)
+
   def close_for_listen(self) -> None:
     """Closed-jaw idle pose while Puppet is listening for speech."""
     self._is_open = False
-    with self._lock:
-      # Drive closed while PWM is awake, then sleep so the servo goes quiet.
-      self._set_outputs_enabled(True)
-      self._pca.set_servo_angle(self._channel, self._closed_deg)
-      self._set_outputs_enabled(False)
+    self._rest_at(self._closed_deg)
 
   def open_at_start(self) -> None:
     """Open-jaw pose when the system boots."""
     self._is_open = True
-    with self._lock:
-      self._set_outputs_enabled(True)
-      self._pca.set_servo_angle(self._channel, self._open_deg)
-      self._set_outputs_enabled(False)
+    self._rest_at(self._open_deg)
 
   def reset(self) -> None:
     self.clear_sync()
@@ -331,7 +355,9 @@ class PhonemeMouth:
 
   def on_reply_sync_start(self) -> None:
     self._reply_sample_offset = self._start_delay_samples
-    self._set_outputs_enabled(True)
+    with self._lock:
+      self._sleep_ticket += 1  # a rest that was about to switch the servo off no longer applies
+      self._set_outputs_enabled(True)
     self._debug.reply_sync_start()
 
   def close(self) -> None:
@@ -346,8 +372,11 @@ class PhonemeMouth:
       self._timeline_cond.notify_all()
     self._is_open = False
     with self._lock:
+      self._sleep_ticket += 1
       self._set_outputs_enabled(True)
       self._pca.set_servo_angle(self._channel, self._closed_deg)
+    time.sleep(self._rest_hold_s)  # shutting down: nothing is waiting, and the jaw must get there
+    with self._lock:
       self._set_outputs_enabled(False)
     bus = self._bus
     if bus is not None and hasattr(bus, "close"):
@@ -395,6 +424,7 @@ def create_mouth(config: dict[str, Any], *, sample_rate: int = 22050) -> MouthCo
     sample_rate=sample_rate,
     bus=bus,
     debug=debug,
+    rest_hold_ms=int(mouth_cfg.get("rest_hold_ms", 300)),
   )
   logger.info(
     "Mouth servo on I2C bus %d ch %d (binary %.0f° / %.0f°, mode=%s, sleep-idle%s)",
