@@ -70,7 +70,10 @@ class NavConfig:
   margin_m: float = 0.07
   sensor_forward_m: float = 0.10  # measured
   stop_m: float = 0.30            # never roll with something this near straight ahead (20 cm from the puppet's front)
-  slow_m: float = 0.90            # full speed only with this much room
+  slow_m: float = 0.65            # full speed only with this much room
+  open_weight: float = 10.0       # how much a metre of free room counts against a degree off the wanted heading
+  explore_open_weight: float = 25.0   # ... when looking for a way on with no place to reach (roaming, searching)
+  turn_slowdown: float = 0.8      # share of the speed given up when steering pivot_deg off straight ahead
   lookahead_m: float = 0.60       # a direction is free when the corridor is clear this far
   # Memory of obstacles
   cell_m: float = 0.08
@@ -88,11 +91,13 @@ class NavConfig:
   tof_stop_m: float = 0.18        # never roll forward with something this near the sensor, in the robot's path
   tof_clear_m: float = 1.5        # where it sees no obstacle, the floor is free this far
   low_memory_s: float = 15.0      # how long what only the sensor saw is remembered once out of its view
-  # Follow
-  follow_stop_m: float = 0.9
+  # Follow. Seen with the children: they stand 0.6 to 0.9 m in front of the
+  # puppet and call "Komm!"; with 0.9 m kept and 0.3 m before it started again
+  # it stood still for 39 % of a game of following.
+  follow_stop_m: float = 0.55
   follow_gain: float = 0.5        # m/s per metre beyond the stop distance
   follow_center_deg: float = 6.0
-  follow_restart_m: float = 0.30  # start rolling again when they are this much further than wanted
+  follow_restart_m: float = 0.20  # start rolling again when they are this much further than wanted
   follow_lost_s: float = 2.5      # a missing detection this short is the detector, not the person
   follow_chase_s: float = 9.0     # out of sight: go to where they were for at most this long
   person_conf: float = 0.45
@@ -102,6 +107,13 @@ class NavConfig:
   seek_leg_s: float = 14.0
   seek_giveup_s: float = 180.0
   seek_blocked_found_s: float = 4.0
+  # Whoever stands in front of the puppet when it has finished counting has
+  # not hidden (yet), or is not playing. Seen with the children: "Gefunden!"
+  # half a second after "Ich komme!", in four games of six. So it first stands
+  # and notes who is there, looks all the way round, and only finds somebody
+  # at one of those spots when the look round has found nobody else.
+  seek_settle_s: float = 0.7
+  seek_bystander_m: float = 0.6
   # Going toward a voice
   join_max_m: float = 2.5
   join_max_s: float = 18.0
@@ -453,6 +465,9 @@ class Navigator:
     self._look_spots: list[tuple[float, float]] = []
     self._blocked_since: Optional[float] = None
     self._voice: Optional[tuple[float, float]] = None     # (absolute heading, heard at)
+    self._first_look = mode == "seek"                     # hide and seek: the look round right after counting
+    self._bystanders: list[tuple[float, float]] = []      # where people stood when the counting ended
+    self._stayed: Optional[Person] = None                 # the last of them seen still standing there
     self._join_from: Optional[tuple[float, float]] = None
     self._lost_phase = ""
     self._lost_at = 0.0
@@ -473,14 +488,26 @@ class Navigator:
     self._scene_at = now
     sx, sy = self._sensor_at(x, y, yaw_deg)
     self.map.add_scan(sx, sy, yaw_deg, self._ranges, self._fov, self._range_max, now)
-    person = self._nearest_person(scene)
-    if person is None:
+    people = []
+    for dist, bearing in self._people(scene):
+      ang = math.radians(yaw_deg + bearing)
+      people.append(Person(sx + dist * math.cos(ang), sy + dist * math.sin(ang), dist, bearing, now))
+    if self.mode == "seek" and self._first_look:
+      if now - self._started <= self.cfg.seek_settle_s:
+        self._bystanders.extend((p.x, p.y) for p in people)
+      stayed = [p for p in people if self._is_bystander(p)]
+      if stayed:
+        self._stayed = stayed[0]
+      people = [p for p in people if not self._is_bystander(p)]
+    if not people:
       self._person_hits = 0
       return
-    dist, bearing = person
-    ang = math.radians(yaw_deg + bearing)
-    self._person = Person(sx + dist * math.cos(ang), sy + dist * math.sin(ang), dist, bearing, now)
+    self._person = people[0]
     self._person_hits += 1
+
+  def _is_bystander(self, person: Person) -> bool:
+    reach = self.cfg.seek_bystander_m
+    return any(math.hypot(person.x - bx, person.y - by) < reach for bx, by in self._bystanders)
 
   def _sensor_at(self, x: float, y: float, yaw_deg: float) -> tuple[float, float]:
     """Where camera and distance sensor are when the robot is at (x, y) facing ``yaw_deg``."""
@@ -522,8 +549,9 @@ class Navigator:
       return None
     return self._tof_ahead
 
-  def _nearest_person(self, scene: dict[str, Any]) -> Optional[tuple[float, float]]:
-    best: Optional[tuple[float, float]] = None
+  def _people(self, scene: dict[str, Any]) -> list[tuple[float, float]]:
+    """(distance, bearing) of everybody in the picture, nearest first."""
+    found: list[tuple[float, float]] = []
     for obj in scene.get("objects") or []:
       if not isinstance(obj, dict) or str(obj.get("label") or "").lower() != "person":
         continue
@@ -540,9 +568,8 @@ class Navigator:
       if not isinstance(bearing, (int, float)):
         cx = obj.get("cx")
         bearing = -float(cx) * self._fov / 2.0 if isinstance(cx, (int, float)) else 0.0
-      if best is None or dist < best[0]:
-        best = (dist, float(bearing))
-    return best
+      found.append((dist, float(bearing)))
+    return sorted(found)
 
   def ingest_odo(self, sample: dict[str, Any], yaw_deg: float, now: float) -> None:
     self.stuck.ingest(sample, yaw_deg, now)
@@ -613,7 +640,7 @@ class Navigator:
     clear = corridor_clearance(pts, self.HEADINGS, half, 3.0)
     need = cfg.lookahead_m if need_m is None else max(cfg.stop_m, min(cfg.lookahead_m, need_m))
     cost = np.abs(self.HEADINGS - goal_rel) + 0.5 * np.abs(self.HEADINGS - self._last_choice)
-    cost = cost - 10.0 * np.minimum(clear, 2.0)
+    cost = cost - (cfg.explore_open_weight if explore else cfg.open_weight) * np.minimum(clear, 2.0)
     if explore:
       cost = cost + np.array(
         [45.0 * self._visit_penalty(x, y, yaw_deg, float(h), now) for h in self.HEADINGS], dtype=np.float32
@@ -651,7 +678,7 @@ class Navigator:
     go = float(clear[int(np.abs(self.HEADINGS - choice).argmin())])
     reach = max(ahead, min(go, ahead + 0.6))
     room = max(0.0, min(1.0, (reach - cfg.stop_m) / max(0.05, cfg.slow_m - cfg.stop_m)))
-    v = v_des * max(0.3, room) * max(0.35, 1.0 - 0.8 * abs(choice) / cfg.pivot_deg)
+    v = v_des * max(0.3, room) * max(0.35, 1.0 - cfg.turn_slowdown * abs(choice) / cfg.pivot_deg)
     v = min(v, 0.03 + 2.0 * (ahead - cfg.stop_m))
     return NavCommand(v, w, reason if abs(choice - goal_rel) < 12.0 else "avoid")
 
@@ -881,6 +908,16 @@ class Navigator:
     cfg = self.cfg
     if now - self._started >= cfg.seek_giveup_s:
       return NavCommand(0.0, 0.0, "giveup", "giveup")
+    if self._first_look:
+      if now - self._started <= cfg.seek_settle_s:
+        return NavCommand(0.0, 0.0, "look")  # who is standing there?
+      if self._spin_left <= 0.0:
+        # Nobody else turned up all the way round: whoever stayed where they were is found after all.
+        self._first_look = False
+        self._bystanders = []
+        if self._person_fresh(now) is None and self._stayed is not None and now - self._stayed.seen_at <= 0.35:
+          self._person = self._stayed
+          self._person_hits = 2
     person = self._person_fresh(now)
     if person is not None and self._person_hits >= 2:
       if person.dist_m <= cfg.found_m:

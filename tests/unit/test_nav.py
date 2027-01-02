@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sim"))
 
 import nav_sim as sim  # noqa: E402
 
-from puppet.play.nav import LocalMap, NavConfig, Navigator, StuckMonitor, corridor_clearance  # noqa: E402
+from puppet.play.nav import LocalMap, NavConfig, Navigator, StuckMonitor, corridor_clearance, wrap_deg  # noqa: E402
 from puppet.play.odometry import OdomTracker  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -98,7 +98,7 @@ def test_open_room_means_full_speed_straight_on() -> None:
 def test_slows_before_a_wall_and_turns_instead_of_touching_it() -> None:
   nav = Navigator(NavConfig(), rng=random.Random(1))
   nav.reset("roam", 0.0)
-  nav.ingest_scene(_scene(_wall(0.7)), 0, 0, 0, 0.0)
+  nav.ingest_scene(_scene(_wall(0.45)), 0, 0, 0, 0.0)       # 0.55 m from the wheels: less than slow_m
   near = nav.step(0, 0, 0, 0.05)
   nav.ingest_scene(_scene(_wall(0.2)), 0, 0, 0, 0.1)        # 0.2 m from the lens, 0.3 m from the wheels
   at = nav.step(0, 0, 0, 0.15)
@@ -157,10 +157,65 @@ def test_seek_finds_a_person_seen_twice_within_reach() -> None:
   nav = Navigator(NavConfig(), rng=random.Random(1))
   nav.reset("seek", 0.0)
   person = {"label": "person", "conf": 0.8, "dist_m": 1.8, "bearing_deg": 10.0}
-  nav.ingest_scene(_scene([None] * 25, [person]), 0, 0, 0, 0.0)
-  assert nav.step(0, 0, 0, 0.05).event is None      # once could be the detector
-  nav.ingest_scene(_scene([None] * 25, [person]), 0, 0, 0, 0.1)
-  assert nav.step(0, 0, 0, 0.15).event == "found"
+  nav.ingest_scene(_scene([None] * 25), 0, 0, 0, 0.0)
+  nav.step(0, 0, 0, 0.05)
+  nav.ingest_scene(_scene([None] * 25, [person]), 0, 0, 20, 2.0)   # turns up while it looks round
+  assert nav.step(0, 0, 20, 2.05).event is None      # once could be the detector
+  nav.ingest_scene(_scene([None] * 25, [person]), 0, 0, 20, 2.1)
+  assert nav.step(0, 0, 20, 2.15).event == "found"
+
+
+def _look_round(nav, start: float, person=None, *, every: int = 1) -> tuple[float, object]:
+  """Turn with the navigator until the look round is over (or something ends the game)."""
+  now, yaw, cmd = start, 0.0, None
+  for k in range(400):
+    now += 0.1
+    rel = wrap_deg(person[1] - yaw) if person else 99.0
+    seen = [{"label": "person", "conf": 0.8, "dist_m": person[0], "bearing_deg": rel}] if abs(rel) < 35 else []
+    nav.ingest_scene(_scene([None] * 25, seen), 0, 0, yaw, now)
+    cmd = nav.step(0, 0, yaw, now + 0.02)
+    if cmd.event is not None or cmd.reason != "look":
+      break
+    yaw = wrap_deg(yaw + cmd.w_dps * 0.1)
+  return now, cmd
+
+
+def test_whoever_still_stands_there_after_the_count_is_found_only_after_a_look_round() -> None:
+  nav = Navigator(NavConfig(), rng=random.Random(1))
+  nav.reset("seek", 0.0)
+  now, cmd = _look_round(nav, 0.0, person=(1.4, 0.0))
+  assert cmd.event == "found"
+  assert now > 8.0   # it turned all the way round first, and did not shout "found" into their face
+
+
+def test_someone_else_seen_during_the_look_round_is_found_at_once() -> None:
+  nav = Navigator(NavConfig(), rng=random.Random(1))
+  nav.reset("seek", 0.0)
+  stays = {"label": "person", "conf": 0.8, "dist_m": 1.4, "bearing_deg": 0.0}
+  for k in range(8):
+    nav.ingest_scene(_scene([None] * 25, [stays]), 0, 0, 0, k * 0.1)
+    assert nav.step(0, 0, 0, k * 0.1 + 0.02).event is None
+  hider = {"label": "person", "conf": 0.8, "dist_m": 1.9, "bearing_deg": -25.0}   # 0.9 m from where the other stands
+  nav.ingest_scene(_scene([None] * 25, [stays, hider]), 0, 0, 0, 1.0)
+  nav.step(0, 0, 0, 1.02)
+  nav.ingest_scene(_scene([None] * 25, [stays, hider]), 0, 0, 0, 1.1)
+  assert nav.step(0, 0, 0, 1.12).event == "found"
+
+
+def test_follow_comes_to_a_child_who_stands_a_step_away() -> None:
+  nav = Navigator(NavConfig(), rng=random.Random(1))
+  nav.reset("follow", 0.0)
+  cmd = None
+  for k in range(6):
+    child = {"label": "person", "conf": 0.8, "dist_m": 0.8, "bearing_deg": 0.0}   # where they stood and called "Komm!"
+    nav.ingest_scene(_scene([None] * 25, [child]), 0, 0, 0, k * 0.1)
+    cmd = nav.step(0, 0, 0, k * 0.1 + 0.02)
+  assert cmd.reason == "approach" and cmd.v_mps > 0.05
+  for k in range(6, 12):
+    child = {"label": "person", "conf": 0.8, "dist_m": 0.58, "bearing_deg": 0.0}
+    nav.ingest_scene(_scene([None] * 25, [child]), 0, 0, 0, k * 0.1)
+    cmd = nav.step(0, 0, 0, k * 0.1 + 0.02)
+  assert cmd.reason == "close" and cmd.v_mps == 0.0
 
 
 def _odo(counts, pwm=80.0, v_ref=800.0, w_ref=0.0):

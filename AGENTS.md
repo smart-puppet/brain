@@ -95,7 +95,7 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   (systemd brings it back; there is no sudo). Never `pkill -f` a pattern that
   the command line itself contains: it kills the shell that runs it.
 
-## Open on the robot (1.1.2027: written without the robot, not deployed)
+## Open on the robot (2.1.2027: written without the robot, not deployed)
 
 - The listening work of 1.1. (known voices, "meant for me", HMI switches) has
   only run on the PC. To deploy: copy `models/voice/*.onnx` to the robot's
@@ -107,15 +107,23 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
 - The thresholds of `hearing` come from public recordings and simulated rooms,
   and from one logged evening; none was tuned in the living room.
 - Free roaming works with camera and distance sensor (4.3 m in 90 s in a
-  cluttered room) but rolls slowly, 0.06 m/s in the middle. Two changes were
-  planned and not tried: weigh open room more in the heading cost of `_steer`
-  when exploring (the `10.0 * clear` term, try 25), and reach full speed with
-  less room ahead (`play.nav.slow_m` 0.9, try 0.65).
+  cluttered room) but rolls slowly, 0.06 m/s in the middle. Both planned
+  changes are in the code since 2.1. (`explore_open_weight` 25, `slow_m`
+  0.65: 17 % more ground in the simulator) and have not driven.
+- Play fixes of 2.1., from a logged morning of the children playing (branch
+  `play-fixes`, on top of what the robot runs): follow keeps 0.55 m instead of
+  0.9, hide and seek counts to twenty and looks round before it finds whoever
+  still stands there, no `BodyStatus` line for the LLM, the jaw's servo keeps
+  its signal 0.3 s after it is sent shut. None of it has run on the robot.
+  Still open from that log: in follow the puppet stands for a third of the
+  time because somebody is talking (`_nav_hold` "listen").
 - The last navigator fix (no turn-rate smoothing coming out of a turn on the
   spot) is on the robot but has never driven. Calibrate once before driving
   (`eyes/calibration.json` stays on the robot).
-- Not driven for real since the sensor: follow, hide and seek, going toward a
-  voice. Step-down detection has never met a real step.
+- Step-down detection has never met a real step.
+- How a game went is in the journal: `Play <mode> → <reason> ... person=`
+  every 2 s and at every change of reason. Sum the time per reason before
+  changing anything ("close" and "listen" were 73 % of a game of following).
 - The Hase profile's stories, songs and voice are still Elmo's.
 - wink has no GitHub repository yet: `git push -u origin main` in
   `~/Projects/01-Puppet/wink` once `smart-puppet/wink` exists.

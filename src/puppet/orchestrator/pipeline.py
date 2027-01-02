@@ -2020,13 +2020,12 @@ class Orchestrator:
     )
 
   def _body_status_line(self) -> str:
-    # Idle "standing still" is English Gemma copies as the whole reply. Only inject
-    # while rolling so it knows not to add <<follow>> / <<seek>> again.
-    mode = self._play.mode if self._play is not None else "idle"
-    if mode not in ("follow", "seek"):
-      return ""
-    motion = "on" if self._play.allow_motion else "off"
-    return f"BodyStatus: {mode}. Motion={motion}."
+    # Nothing, in every mode. Idle "standing still" is English Gemma copies as
+    # the whole reply. "BodyStatus: follow." while rolling made it answer "Ich
+    # folge dir." to whatever the child said, a whole game long; with the same
+    # conversation on the PC, 21 of 36 replies with the line and 7 without.
+    # A second <<follow>> / <<seek>> needs no guarding: the mode is already set.
+    return ""
 
   def _user_asked_to_see(self, text: str) -> bool:
     """True when the child asked what is in front of the camera."""

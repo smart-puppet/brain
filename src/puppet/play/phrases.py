@@ -8,10 +8,21 @@ _PHRASES: dict[str, dict[str, str]] = {
     "fr": "D'accord! Je te suis. Dis arrete si tu veux que je reste.",
     "de": "Okay! Ich folge dir. Sag Stopp wenn ich stehen bleiben soll.",
   },
+  # To twenty: counting to ten took under five seconds, and the children were
+  # still standing in front of the puppet when it said "Ich komme!".
   "seek": {
-    "en": "One, two, three, four, five, six, seven, eight, nine, ten. Ready or not, here I come!",
-    "fr": "Un, deux, trois, quatre, cinq, six, sept, huit, neuf, dix. J'arrive!",
-    "de": "Eins, zwei, drei, vier, fünf, sechs, sieben, acht, neun, zehn. Ich komme!",
+    "en": (
+      "One, two, three, four, five, six, seven, eight, nine, ten, eleven, twelve, thirteen, fourteen, "
+      "fifteen, sixteen, seventeen, eighteen, nineteen, twenty. Ready or not, here I come!"
+    ),
+    "fr": (
+      "Un, deux, trois, quatre, cinq, six, sept, huit, neuf, dix, onze, douze, treize, quatorze, "
+      "quinze, seize, dix-sept, dix-huit, dix-neuf, vingt. J'arrive!"
+    ),
+    "de": (
+      "Eins, zwei, drei, vier, fünf, sechs, sieben, acht, neun, zehn, elf, zwölf, dreizehn, vierzehn, "
+      "fünfzehn, sechzehn, siebzehn, achtzehn, neunzehn, zwanzig. Ich komme!"
+    ),
   },
   "found": {
     "en": "Found you!",

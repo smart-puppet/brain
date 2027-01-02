@@ -47,7 +47,10 @@ class PCA9685:
     if self._enabled is True:
       return
     mode = self.read_byte(_MODE1)
-    awake = mode & ~_MODE1_SLEEP
+    # A chip that was put to sleep with its outputs running reads back with
+    # RESTART set. Written back as read, that restarts the outputs in the same
+    # write that starts the oscillator, before it is stable.
+    awake = mode & ~_MODE1_SLEEP & ~_MODE1_RESTART
     self._bus.write_byte_data(self._address, _MODE1, awake)
     # Oscillator needs >= 500 µs after leaving sleep before RESTART.
     time.sleep(0.001)
