@@ -41,7 +41,9 @@ def test_mouth_wakes_pca_while_talking() -> None:
   pca.reset_mock()
 
   mouth.on_reply_sync_start()
-  pca.set_enabled.assert_called_once_with(True)
+  pca.set_enabled.assert_not_called()   # nothing on the thread that starts the voice
+  mouth._apply_open(True, force=True)   # the first word
+  assert _calls(pca) == ["on", ("angle", 25.0)]
 
   pca.reset_mock()
   mouth.close_for_listen()
@@ -85,6 +87,7 @@ def test_a_reply_that_starts_during_the_hold_keeps_the_servo_on() -> None:
   mouth = PhonemeMouth(pca, channel=15, closed_deg=10.0, open_deg=25.0, mode="word", rest_hold_ms=80)
   pca.reset_mock()
   mouth.close_for_listen()
+  time.sleep(0.02)
   mouth.on_reply_sync_start()  # the puppet speaks again right away
   time.sleep(0.15)
   assert "off" not in _calls(pca)
@@ -120,3 +123,100 @@ def test_mouth_close_sleeps_pca() -> None:
     ((False,),),
   ]
   pca.set_servo_angle.assert_called_with(15, 10.0)
+
+
+class _Bus:
+  """A servo board on a bus that fails when told to."""
+
+  def __init__(self) -> None:
+    self.reg = {0x00: 0x11, 0xFE: 0x1E}   # as after power-on: asleep, 200 Hz
+    self.fail: list[int] = []             # errno of the next exchanges, 0 = works
+    self.exchanges = 0
+
+  def _maybe_fail(self) -> None:
+    self.exchanges += 1
+    if self.fail:
+      code = self.fail.pop(0)
+      if code:
+        raise OSError(code, "bus")
+
+  def read_byte_data(self, address: int, register: int) -> int:
+    self._maybe_fail()
+    return self.reg.get(register, 0)
+
+  def write_byte_data(self, address: int, register: int, value: int) -> None:
+    self._maybe_fail()
+    if register == 0x00:
+      value &= 0x7F   # RESTART reads back 0 once written
+    self.reg[register] = value
+
+  def close(self) -> None:
+    pass
+
+
+def test_a_byte_that_is_not_acknowledged_is_sent_again() -> None:
+  bus = _Bus()
+  pca = PCA9685(bus)
+  pca.set_pwm_frequency(50.0)
+  bus.fail = [121, 121, 0]   # twice no answer, then fine
+  pca.set_servo_angle(15, 125.0)
+  assert bus.reg[0x44] == 0x83 and bus.reg[0x45] == 0x01
+
+
+def test_a_stuck_bus_is_not_tried_again() -> None:
+  import pytest
+
+  bus = _Bus()
+  pca = PCA9685(bus)
+  pca.set_pwm_frequency(50.0)
+  bus.fail = [110]
+  before = bus.exchanges
+  with pytest.raises(OSError):
+    pca.set_servo_angle(15, 125.0)
+  assert bus.exchanges == before + 1   # a timeout takes long: no second one
+
+
+def test_a_board_that_lost_its_settings_is_set_up_again_before_the_servo_gets_pulses() -> None:
+  bus = _Bus()
+  pca = PCA9685(bus)
+  pca.set_pwm_frequency(50.0)
+  assert bus.reg[0xFE] == 121
+  pca.sleep()
+  bus.reg = {0x00: 0x11, 0xFE: 0x1E}   # its power dipped: 200 Hz again, which throws the jaw to its end stop
+  pca.wake()
+  assert bus.reg[0xFE] == 121 and not bus.reg[0x00] & 0x10
+
+
+def test_a_bus_that_fails_never_reaches_the_voice() -> None:
+  bus = _Bus()
+  pca = PCA9685(bus)
+  pca.set_pwm_frequency(50.0)
+  mouth = PhonemeMouth(pca, channel=15, closed_deg=125.0, open_deg=140.0, mode="word", rest_hold_ms=0, bus=bus)
+  bus.fail = [110] * 50
+  mouth.on_reply_sync_start()
+  mouth._apply_open(True, force=True)     # the thread that moves the jaw goes on
+  mouth.close_for_listen()                # the turn ends as always
+  mouth.open_at_start()
+  assert mouth._io_errors >= 3
+  bus.fail = []
+  mouth._apply_open(True, force=True)     # and the jaw moves again when the bus is back
+  assert bus.reg[0x44] == 0xA5 and not bus.reg[0x00] & 0x10
+  bus.fail = [110] * 50
+  mouth.close()                           # shutting down does not raise either
+
+
+def test_the_brain_starts_without_an_answer_from_the_servo_board(monkeypatch) -> None:
+  import sys
+  import types
+
+  from puppet.hardware import mouth as mouth_module
+
+  bus = _Bus()
+  bus.fail = [110] * 40
+  monkeypatch.setitem(sys.modules, "smbus2", types.SimpleNamespace(SMBus=lambda n: bus))
+  monkeypatch.setattr(mouth_module.time, "sleep", lambda s: None)
+  made = mouth_module.create_mouth({"puppet": {"mouth": {"enabled": True, "closed_deg": 125, "open_deg": 140, "rest_hold_ms": 0}}})
+  assert isinstance(made, PhonemeMouth)
+  bus.fail = []
+  made._apply_open(False, force=True)     # the board answers again: set up first, then the pulse
+  assert bus.reg[0xFE] == 121 and bus.reg[0x44] == 0x83

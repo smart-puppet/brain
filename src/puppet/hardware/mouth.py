@@ -115,6 +115,8 @@ class PhonemeMouth:
     # never moved, and hung open without power until the next reply.
     self._rest_hold_s = max(0.0, rest_hold_ms / 1000.0)
     self._sleep_ticket = 0
+    self._io_errors = 0
+    self._io_error_logged_at = -1e9
     self._debug = debug or MouthDebug(enabled=False, sample_rate=sample_rate)
     self._sample_rate = max(1, int(sample_rate))
     self._pca = pca
@@ -144,6 +146,30 @@ class PhonemeMouth:
     if callable(setter):
       setter(enabled)
 
+  def _servo(self, *steps) -> bool:
+    """Talk to the servo board; a failure is logged and never reaches the caller.
+
+    The jaw is decoration. Seen on the robot: a write that the board did not
+    acknowledge ended the thread that moves the jaw (it stayed where it was,
+    powered), dropped the phrase being spoken, and once stopped the brain
+    while it started.
+    """
+    try:
+      with self._lock:
+        for step in steps:
+          step()
+      return True
+    except OSError as exc:
+      forget = getattr(self._pca, "forget_state", None)
+      if callable(forget):
+        forget()
+      self._io_errors += 1
+      now = time.monotonic()
+      if now - self._io_error_logged_at >= 10.0:
+        logger.warning("Mouth: the servo board did not answer (%s); %d failures so far", exc, self._io_errors)
+        self._io_error_logged_at = now
+      return False
+
   def _playback_samples(self, playback: PlaybackSync | None) -> int:
     if playback is None:
       return 0
@@ -161,8 +187,8 @@ class PhonemeMouth:
     target_samples: int = 0,
   ) -> None:
     self._is_open = angle == self._open_deg
-    with self._lock:
-      self._pca.set_servo_angle(self._channel, angle)
+    # Waking the board here and not when the reply starts keeps a slow bus off the thread that starts the voice.
+    self._servo(lambda: self._set_outputs_enabled(True), lambda: self._pca.set_servo_angle(self._channel, angle))
     self._debug.servo(
       open_mouth=self._is_open,
       angle=angle,
@@ -319,25 +345,28 @@ class PhonemeMouth:
   def _rest_at(self, angle: float) -> None:
     """Send the jaw to a pose, give it time to get there, then let the servo go quiet.
 
-    Returns at once: the PWM is switched off by a timer, unless the jaw is
+    Returns at once, whatever the bus does: the board is talked to on a
+    thread of its own, and the PWM is switched off there unless the jaw is
     needed again before that.
     """
     with self._lock:
       self._sleep_ticket += 1
       ticket = self._sleep_ticket
-      self._set_outputs_enabled(True)
-      self._pca.set_servo_angle(self._channel, angle)
-      if self._rest_hold_s <= 0.0:
-        self._set_outputs_enabled(False)
-        return
-    timer = threading.Timer(self._rest_hold_s, self._sleep_if_still_resting, args=(ticket,))
-    timer.daemon = True
-    timer.start()
+    if self._rest_hold_s <= 0.0:
+      self._rest_now(angle, ticket)
+      return
+    threading.Thread(target=self._rest_now, args=(angle, ticket), name="puppet-mouth-rest", daemon=True).start()
 
-  def _sleep_if_still_resting(self, ticket: int) -> None:
-    with self._lock:
+  def _rest_now(self, angle: float, ticket: int) -> None:
+    self._servo(lambda: self._set_outputs_enabled(True), lambda: self._pca.set_servo_angle(self._channel, angle))
+    if self._rest_hold_s > 0.0:
+      time.sleep(self._rest_hold_s)
+
+    def sleep_if_still_resting() -> None:
       if ticket == self._sleep_ticket and not getattr(self, "_shutdown", False):
         self._set_outputs_enabled(False)
+
+    self._servo(sleep_if_still_resting)
 
   def close_for_listen(self) -> None:
     """Closed-jaw idle pose while Puppet is listening for speech."""
@@ -357,7 +386,6 @@ class PhonemeMouth:
     self._reply_sample_offset = self._start_delay_samples
     with self._lock:
       self._sleep_ticket += 1  # a rest that was about to switch the servo off no longer applies
-      self._set_outputs_enabled(True)
     self._debug.reply_sync_start()
 
   def close(self) -> None:
@@ -373,11 +401,9 @@ class PhonemeMouth:
     self._is_open = False
     with self._lock:
       self._sleep_ticket += 1
-      self._set_outputs_enabled(True)
-      self._pca.set_servo_angle(self._channel, self._closed_deg)
-    time.sleep(self._rest_hold_s)  # shutting down: nothing is waiting, and the jaw must get there
-    with self._lock:
-      self._set_outputs_enabled(False)
+    if self._servo(lambda: self._set_outputs_enabled(True), lambda: self._pca.set_servo_angle(self._channel, self._closed_deg)):
+      time.sleep(self._rest_hold_s)  # shutting down: nothing is waiting, and the jaw must get there
+    self._servo(lambda: self._set_outputs_enabled(False))
     bus = self._bus
     if bus is not None and hasattr(bus, "close"):
       bus.close()
@@ -412,7 +438,16 @@ def create_mouth(config: dict[str, Any], *, sample_rate: int = 22050) -> MouthCo
 
   bus = SMBus(bus_no)
   pca = PCA9685(bus, address=address)
-  pca.set_pwm_frequency(pwm_hz)
+  for attempt in range(5):
+    try:
+      pca.set_pwm_frequency(pwm_hz)
+      break
+    except OSError as exc:
+      # A brain without a jaw is better than no brain: it stopped here once, on a bus that was stuck for a second.
+      logger.warning("Mouth: the servo board did not answer while setting it up (%s), try %d of 5", exc, attempt + 1)
+      time.sleep(0.3)
+  else:
+    logger.error("Mouth: no answer from the servo board on I2C bus %d — the jaw moves again once it answers", bus_no)
 
   mouth = PhonemeMouth(
     pca,
