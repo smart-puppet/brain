@@ -123,7 +123,7 @@ hearing:
   engaged_s: 10
   engaged_asked_s: 20
   quiet_rms: 0.012         # an utterance this quiet is the room, not somebody next to the puppet
-  loud_rms: 0.03           # ... and this loud is next to it
+  loud_rms: 0.025          # ... and this loud is next to it (a tenth of what the children said to it was quieter)
   sure_logprob: -0.8       # the recogniser counts as sure of its words above this
   voices:
     # A small speaker model (28 MB, one CPU core, beside the recogniser). See

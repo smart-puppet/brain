@@ -14,6 +14,7 @@ reason to think it is being spoken to.
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass
 
@@ -115,6 +116,14 @@ def _lang(language: str) -> str:
   return code if code in _GREETING else "en"
 
 
+def differs_much(other: str, text: str) -> bool:
+  """Two recognisers heard different sentences, not one sentence spelt two ways ("Meili" / "Miley")."""
+  if not other.strip():
+    return False
+  a, b = (re.sub(r"\W+", " ", t.lower()).strip() for t in (other, text))
+  return difflib.SequenceMatcher(None, a, b).ratio() < 0.7
+
+
 def called_by_name(text: str, names: tuple[str, ...]) -> bool:
   return any(name and re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE) for name in names)
 
@@ -125,7 +134,7 @@ def meant_for_me(
   engaged_s: float = 10.0,
   engaged_asked_s: float = 20.0,
   quiet_rms: float = 0.012,
-  loud_rms: float = 0.03,
+  loud_rms: float = 0.025,
 ) -> tuple[bool, str]:
   """(answer it?, why). ``engaged_s``: how long after its own words the puppet counts as in a conversation."""
   lang = _lang(heard.language)
@@ -166,18 +175,25 @@ def meant_for_me(
       return True, "a short answer"  # "Ja!" next to the puppet: the recogniser is never sure of those
     if to_you or greeting:
       return True, "in conversation"
+    # The recogniser is rarely sure of a child's words (of 184 utterances of a morning of
+    # play it was sure of 80), and "Komm!", "Zeig mal!", "Was ist das?" went unanswered.
+    # Words that make a question, a command or a wish are taken as heard.
+    if asks or wishes or re.search(_COMMAND[lang], lowered):
+      return True, "in conversation"
     return False, "unclear words"  # guessed words nobody asked for
   # Nobody has talked to the puppet for a while: it wants a reason to think it is spoken to.
   if greeting and (heard.sure or (heard.rms is not None and heard.rms >= loud_rms)):
     return True, "a greeting"
+  # Next to the puppet, also when the recogniser was not sure of the words (see above).
+  near = heard.rms is not None and heard.rms >= loud_rms
+  if (heard.sure and loud or near) and asks:
+    return True, "a question, close by"
+  if (heard.sure and loud or near) and tells:
+    return True, "told to do something, close by"
+  if (heard.sure and loud or near) and wishes:
+    return True, "asked for something, close by"
   if not heard.sure:
     return False, "unclear words"
   if to_you:
     return True, "spoken to somebody"
-  if loud and asks:
-    return True, "a question, close by"
-  if loud and tells:
-    return True, "told to do something, close by"
-  if loud and wishes:
-    return True, "asked for something, close by"
   return False, "not for me"

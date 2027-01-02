@@ -491,3 +491,27 @@ def test_a_grown_up_learns_a_voice_in_their_own_persona(tmp_path, monkeypatch) -
   assert _say(orch, "Who are you?") is None  # a strange voice, even with a question to "you"
   assert _say(orch, "Marvin, who are you?") == "Marvin, who are you?"  # the name always gets through
   orch.close()
+
+
+# From a morning of the children playing with the puppet (2.1.): what the recogniser
+# was not sure of, and what the puppet therefore did not answer on the first day.
+def test_a_command_or_a_question_in_a_conversation_is_taken_as_heard() -> None:
+  for text, rms in (("Komm!", 0.025), ("Zeig mal!", 0.026), ("Was ist das?", 0.039), ("Komm rein! Komm rein!", 0.033)):
+    assert meant_for_me(heard(text, since_reply_s=3.0, sure=False, rms=rms))[0], text
+  # guessed words that ask for nothing are still not answered
+  for text in ("Voll, klar, voll, klar.", "Das Haus seid ihr doch fast.", "Okay, Karl, Fragner, Karl, Fragner."):
+    assert not meant_for_me(heard(text, since_reply_s=3.0, sure=False, rms=0.05))[0], text
+
+
+def test_next_to_a_silent_puppet_a_command_counts_without_sure_words() -> None:
+  assert meant_for_me(heard("Komm jetzt!", since_reply_s=60.0, sure=False, rms=0.027))[0]
+  assert not meant_for_me(heard("Komm jetzt!", since_reply_s=60.0, sure=False, rms=0.015))[0]   # from across the room
+  assert not meant_for_me(heard("Mit meinem Leben ist immer noch unfair.", since_reply_s=60.0, sure=False, rms=0.055))[0]
+
+
+def test_one_sentence_spelt_two_ways_is_not_two_sentences() -> None:
+  from puppet.hearing.addressed import differs_much
+
+  assert not differs_much("Ich bin nicht Meili, ich bin Soe!", "Ich bin nicht Miley, ich bin Zoe.")
+  assert differs_much("Type mal!", "Zeig mal!")
+  assert not differs_much("", "Hallo!")

@@ -27,7 +27,7 @@ from puppet.core.config import get_ready_listen_prompt, language_locale
 from puppet.core.events import EventBus
 from puppet.core.types import Conversation, PipelineState, TranscriptSegment
 from puppet.expression import ExpressionDirector, EyeDisplays, create_eye_displays
-from puppet.hearing.addressed import Heard, meant_for_me
+from puppet.hearing.addressed import Heard, differs_much, meant_for_me
 from puppet.hearing.settings import normalize_switches, read_switches
 from puppet.hearing.voices import create_known_voices
 from puppet.llm.base import LlmBackend
@@ -824,9 +824,10 @@ class Orchestrator:
     ended = self._tts_playback_ended_at
     since = None if ended == float("-inf") else max(0.0, self._utterance_started_at - ended)
     logprob = getattr(self.stt, "last_avg_logprob", None)
+    other = str(getattr(self.stt, "last_alternative", "") or "")
     sure = (
       logprob is None or logprob >= float(self._hearing_cfg.get("sure_logprob", -0.8))
-    ) and not getattr(self.stt, "last_alternative", "")
+    ) and not differs_much(other, text)
     return Heard(
       text=text,
       language=language,

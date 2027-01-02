@@ -192,6 +192,13 @@ hour and is not needed). The model file is listed in `docs/deployment.md`.
   brackets at the end of its label ("English · Marvin (Cedric)"); the persona's
   own name is `persona_name`, or the word before the brackets. Eye derives the
   person the same way (eyes: `debug_web/hearing.py`): keep the two in step.
+- Whisper is rarely sure of a child's words: of 184 utterances of a morning
+  of play its `logprob` was above `hearing.sure_logprob` for 80. So words that
+  make a question, a command or a wish count without it, in a conversation
+  and next to the puppet. To see what a change does to a real session, replay
+  the journal's `WhisperStt transcribed` / `User:` lines through
+  `meant_for_me` (2.1.: 76 % of that morning's utterances are taken; what is
+  refused reads as guessed words and scraps).
 - The LLM cannot do this job: told to answer `<<ignore>>` to what is not meant
   for it, it ignored 2 of 28 television sentences (and no child sentence).
 - Tests without the robot, on public recordings (142 children aged 5 to 9,
